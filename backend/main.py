@@ -1,4 +1,5 @@
 import base64
+import datetime
 import os
 import secrets
 from pathlib import Path
@@ -9,7 +10,7 @@ from dotenv import load_dotenv
 load_dotenv(Path(__file__).with_name(".env"))
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
@@ -18,24 +19,95 @@ from starlette.middleware.sessions import SessionMiddleware
 from github_api import (
     DIFFICULTY,
     LANGS,
+    SORT_OPTIONS,
     TYPES,
     analyze,
     discover,
     gh,
     repo_files,
     safe_branch,
+    safe_file_path,
     safe_owner,
     safe_repo,
 )
 from gsoc import ORGS, UNANNOUNCED_YEARS
-from store import get_plan, remote as using_supabase, remove_saved, save, save_plan, saved
+from store import (
+    PIPELINE_STAGES,
+    get_plan,
+    remote as using_supabase,
+    remove_saved,
+    save,
+    save_plan,
+    saved,
+    update_saved_stage,
+)
 
-app = FastAPI(title="OpenSource Radar", version="0.1.0")
 FRONT = os.getenv("FRONTEND_URL", "http://localhost:5173").rstrip("/")
 BACK = os.getenv("BACKEND_URL", "http://localhost:8000").rstrip("/")
 SECURE = BACK.startswith("https:")
-if SECURE and not os.getenv("SESSION_SECRET"):
-    raise RuntimeError("Configure SESSION_SECRET for production")
+DEFAULT_SESSION_KEY_PATH = Path(__file__).with_name(".radar-session-key")
+
+
+def resolve_session_secret(
+    key_path: Path | None = None,
+    secure: bool | None = None,
+    configured_secret: str | None = None,
+) -> str:
+    """Return configured SESSION_SECRET or atomically persist a local HTTP key."""
+    is_secure = SECURE if secure is None else secure
+    secret = os.getenv("SESSION_SECRET") if configured_secret is None else configured_secret
+    if secret:
+        return secret
+    if is_secure:
+        raise RuntimeError("Configure SESSION_SECRET for production")
+
+    target = key_path or DEFAULT_SESSION_KEY_PATH
+    if target.is_symlink():
+        raise RuntimeError(f"Refusing symlinked local session key path: {target.name}")
+    if target.is_dir():
+        raise RuntimeError(
+            f"Local session key path '{target.name}' is a directory. Remove it or configure SESSION_SECRET."
+        )
+
+    candidate = secrets.token_hex(32)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    try:
+        fd = os.open(target, flags, 0o600)
+        try:
+            os.write(fd, (candidate + "\n").encode("ascii"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
+        return candidate
+    except FileExistsError:
+        pass
+    except OSError as exc:
+        raise RuntimeError(
+            f"Unable to initialize local session key file '{target.name}': {exc.strerror or type(exc).__name__}. "
+            "Configure SESSION_SECRET or ensure the directory is writable."
+        ) from exc
+
+    if target.is_dir():
+        raise RuntimeError(
+            f"Local session key path '{target.name}' is a directory. Remove it or configure SESSION_SECRET."
+        )
+    try:
+        existing = target.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise RuntimeError(
+            f"Unable to read local session key file '{target.name}': {exc.strerror or type(exc).__name__}. "
+            "Configure SESSION_SECRET or check file permissions."
+        ) from exc
+
+    if len(existing) < 32:
+        raise RuntimeError(
+            f"Local session key file '{target.name}' is empty or too short; remove it or configure SESSION_SECRET."
+        )
+    return existing
 
 
 def _allowed_origins():
@@ -53,19 +125,7 @@ def _allowed_origins():
 ALLOWED_ORIGINS = _allowed_origins()
 CROSS_SITE = SECURE and (urlparse(FRONT).netloc != urlparse(BACK).netloc)
 
-app.add_middleware(
-    SessionMiddleware,
-    secret_key=os.getenv("SESSION_SECRET") or secrets.token_hex(32),
-    https_only=SECURE,
-    same_site="none" if CROSS_SITE else "lax",
-)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=ALLOWED_ORIGINS,
-    allow_credentials=True,
-    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type"],
-)
+router = APIRouter()
 
 # Tokens are kept only in server memory; the browser session stores an opaque reference.
 sessions: dict[str, dict] = {}
@@ -91,7 +151,7 @@ def check_origin(r: Request):
         raise HTTPException(403, "Origin not allowed")
 
 
-@app.get("/api/health")
+@router.get("/api/health")
 def health():
     return {
         "status": "ok",
@@ -111,12 +171,14 @@ def health():
     }
 
 
-@app.get("/api/catalog")
+@router.get("/api/catalog")
 def catalog():
     return {
         "types": list(TYPES),
         "languages": sorted(LANGS),
         "difficulties": list(DIFFICULTY),
+        "sort_options": list(SORT_OPTIONS),
+        "pipeline_stages": list(PIPELINE_STAGES),
         "organizations": ORGS,
         "years": sorted({y for o in ORGS for y in o["years"]}, reverse=True),
         "gsoc_unannounced_years": UNANNOUNCED_YEARS,
@@ -127,13 +189,13 @@ def catalog():
     }
 
 
-@app.get("/api/me")
+@router.get("/api/me")
 def me(r: Request):
     u = identity(r)
     return {"login": u.get("login"), "avatar": u.get("avatar"), "connected": bool(u)}
 
 
-@app.get("/api/auth/github")
+@router.get("/api/auth/github")
 def login(r: Request):
     cid = os.getenv("GITHUB_CLIENT_ID")
     if not cid or not os.getenv("GITHUB_CLIENT_SECRET"):
@@ -153,7 +215,7 @@ def login(r: Request):
     )
 
 
-@app.get("/api/auth/callback")
+@router.get("/api/auth/callback")
 async def callback(
     r: Request,
     code: str | None = None,
@@ -191,14 +253,14 @@ async def callback(
     return RedirectResponse(FRONT)
 
 
-@app.post("/api/auth/logout")
+@router.post("/api/auth/logout")
 def logout(r: Request):
     check_origin(r)
     sessions.pop(r.session.pop("sid", None), None)
     return {"ok": True}
 
 
-@app.get("/api/discover")
+@router.get("/api/discover")
 async def search(
     r: Request,
     kind: str = "All",
@@ -207,26 +269,40 @@ async def search(
     mode: str = "general",
     year: int = 2026,
     q: str = "",
+    sort_by: str = "score",
+    hide_stale: bool = False,
+    hide_risky: bool = False,
 ):
-    return await discover(kind, language, difficulty, mode, year, q, token(r))
+    return await discover(
+        kind,
+        language,
+        difficulty,
+        mode,
+        year,
+        q,
+        token(r),
+        sort_by=sort_by,
+        hide_stale=hide_stale,
+        hide_risky=hide_risky,
+    )
 
 
-@app.get("/api/analyze/{owner}/{repo}/{number}")
+@router.get("/api/analyze/{owner}/{repo}/{number}")
 async def details(r: Request, owner: str, repo: str, number: int):
     return await analyze(owner + "/" + repo, number, token(r))
 
 
-@app.get("/api/files/{owner}/{repo}")
+@router.get("/api/files/{owner}/{repo}")
 async def list_files(r: Request, owner: str, repo: str, branch: str = "", q: str = ""):
     return await repo_files(owner + "/" + repo, branch=branch or None, query=q, token=token(r))
 
 
-@app.get("/api/saved")
+@router.get("/api/saved")
 def list_saved(r: Request):
     return saved(user(r))
 
 
-@app.post("/api/saved")
+@router.post("/api/saved")
 def mark(r: Request, issue: dict):
     check_origin(r)
     if not all(k in issue for k in ("id", "repo", "number", "title", "url")):
@@ -235,7 +311,7 @@ def mark(r: Request, issue: dict):
     return save(user(r), issue)
 
 
-@app.delete("/api/saved/{issue_id}")
+@router.delete("/api/saved/{issue_id}")
 def unmark(r: Request, issue_id: str):
     check_origin(r)
     if not issue_id or len(issue_id) > 64:
@@ -243,14 +319,32 @@ def unmark(r: Request, issue_id: str):
     return remove_saved(user(r), issue_id)
 
 
+class StageUpdate(BaseModel):
+    stage: str
+
+
+@router.patch("/api/saved/{issue_id}/stage")
+def set_saved_stage(r: Request, issue_id: str, payload: StageUpdate):
+    check_origin(r)
+    if not issue_id or len(issue_id) > 64:
+        raise HTTPException(400, "Invalid issue id")
+    if payload.stage not in PIPELINE_STAGES:
+        raise HTTPException(400, "Invalid pipeline stage")
+    updated = update_saved_stage(user(r), issue_id, payload.stage)
+    if not updated:
+        raise HTTPException(404, "Saved issue not found")
+    return updated
+
+
 class PlanRequest(BaseModel):
     repo: str
     number: int
     paths: list[str] = []
     policy_reviewed: bool = False
+    include_draft_patch: bool = False
 
 
-@app.post("/api/plan")
+@router.post("/api/plan")
 async def plan(r: Request, p: PlanRequest):
     check_origin(r)
     if not p.policy_reviewed:
@@ -265,40 +359,49 @@ async def plan(r: Request, p: PlanRequest):
         raise HTTPException(409, "No CONTRIBUTING file found; review manually before using AI.")
     files = {}
     for path in p.paths[:5]:
-        if len(path) > 200 or any(part in (".", "..", "") for part in path.split("/")):
-            raise HTTPException(400, "Invalid file path")
-        obj = await gh(f"/repos/{safe_repo(p.repo)}/contents/{quote(path, safe='/')}", token(r))
+        clean_path = safe_file_path(path)
+        obj = await gh(f"/repos/{safe_repo(p.repo)}/contents/{quote(clean_path, safe='/')}", token(r))
         if isinstance(obj, dict) and obj.get("type") == "file" and obj.get("size", 0) < 100000 and obj.get("content"):
-            files[path] = base64.b64decode(obj["content"]).decode("utf8", errors="replace")[:8000]
+            files[clean_path] = base64.b64decode(obj["content"]).decode("utf8", errors="replace")[:8000]
     from agent import prepare
 
-    return prepare(issue, files)
+    return prepare(issue, files, include_draft_patch=p.include_draft_patch)
 
 
 class SavedPlanPayload(BaseModel):
     mode: str = "manual"
+    stage: str = "planned"
+    stage_updated_at: str = Field(default="", max_length=64)
     plan_text: str = Field(default="", max_length=32000)
+    test_plan: str = Field(default="", max_length=8000)
+    risk_notes: str = Field(default="", max_length=8000)
+    draft_patch: str = Field(default="", max_length=16000)
     target_paths: list[str] = Field(default_factory=list, max_length=10)
     pr_title: str = Field(default="", max_length=200)
     pr_body: str = Field(default="", max_length=12000)
     fork_owner: str = Field(default="", max_length=60)
     branch: str = Field(default="", max_length=120)
     readiness: dict[str, bool] = Field(default_factory=dict)
+    readiness_evidence: dict[str, dict[str, str]] = Field(default_factory=dict)
 
 
-@app.get("/api/plans/{owner}/{repo}/{number}")
+@router.get("/api/plans/{owner}/{repo}/{number}")
 def load_saved_plan(r: Request, owner: str, repo: str, number: int):
     full_repo = safe_repo(owner + "/" + repo)
     data = get_plan(user(r), full_repo, number)
     return {"found": bool(data), "plan": data}
 
 
-@app.post("/api/plans/{owner}/{repo}/{number}")
+@router.post("/api/plans/{owner}/{repo}/{number}")
 def store_saved_plan(r: Request, owner: str, repo: str, number: int, payload: SavedPlanPayload):
     check_origin(r)
     full_repo = safe_repo(owner + "/" + repo)
     if number < 1:
         raise HTTPException(400, "Invalid issue number")
+    if payload.stage not in PIPELINE_STAGES:
+        raise HTTPException(400, "Invalid pipeline stage")
+    for p_item in payload.target_paths:
+        safe_file_path(p_item)
     return save_plan(user(r), full_repo, number, payload.model_dump())
 
 
@@ -326,7 +429,7 @@ def _summarize_pr_items(raw_items):
     return items, counts
 
 
-@app.get("/api/contributions")
+@router.get("/api/contributions")
 async def contributions(r: Request):
     u = identity(r)
     if not u:
@@ -340,7 +443,7 @@ async def contributions(r: Request):
     return {"connected": True, "login": u["login"], "counts": counts, "total": len(items), "items": items}
 
 
-@app.get("/api/contributions/public")
+@router.get("/api/contributions/public")
 async def public_contributions(r: Request, username: str):
     clean_user = safe_owner(username.strip())
     try:
@@ -371,7 +474,7 @@ async def public_contributions(r: Request, username: str):
     }
 
 
-@app.get("/api/reviews/{owner}/{repo}/{number}")
+@router.get("/api/reviews/{owner}/{repo}/{number}")
 async def reviews(r: Request, owner: str, repo: str, number: int):
     repo_full = safe_repo(owner + "/" + repo)
     if number < 1:
@@ -441,9 +544,10 @@ class Readiness(BaseModel):
     lint: bool = False
     diff_reviewed: bool = False
     focused: bool = False
+    evidence: dict[str, dict[str, str]] = Field(default_factory=dict)
 
 
-@app.post("/api/readiness")
+@router.post("/api/readiness")
 def readiness(x: Readiness):
     weights = {
         "policy": 20,
@@ -453,13 +557,20 @@ def readiness(x: Readiness):
         "diff_reviewed": 20,
         "focused": 10,
     }
-    values = x.model_dump()
+    values = x.model_dump(exclude={"evidence"})
     score = sum(w for k, w in weights.items() if values[k])
+    evidence_count = sum(
+        1
+        for k, checked in values.items()
+        if checked and (x.evidence.get(k) or {}).get("note", "").strip()
+    )
     return {
         "score": score,
         "ready": score == 100,
-        "basis": "Self-reported checklist, not independently verified tests.",
+        "basis": "Self-reported checklist with contributor evidence notes, not independently verified tests.",
         "missing": [k for k, v in values.items() if not v],
+        "evidence_count": evidence_count,
+        "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }
 
 
@@ -474,7 +585,7 @@ class CompareUrlRequest(BaseModel):
     explicit_approval: bool = False
 
 
-@app.post("/api/compare-url")
+@router.post("/api/compare-url")
 def build_compare_url(r: Request, req: CompareUrlRequest):
     check_origin(r)
     repo = safe_repo(req.repo)
@@ -514,3 +625,35 @@ def build_compare_url(r: Request, req: CompareUrlRequest):
         "requires_human_action": True,
         "notice": "OpenSource Radar never submits PRs or contacts maintainers automatically. Review your diff on GitHub and click Create pull request manually.",
     }
+
+
+def create_app(
+    session_key_path: Path | None = None,
+    secure: bool | None = None,
+    configured_secret: str | None = None,
+) -> FastAPI:
+    """Create a FastAPI application wired with persistent local or configured session signing."""
+    is_secure = SECURE if secure is None else secure
+    app_instance = FastAPI(title="OpenSource Radar", version="0.1.0")
+    app_instance.add_middleware(
+        SessionMiddleware,
+        secret_key=resolve_session_secret(
+            key_path=session_key_path,
+            secure=is_secure,
+            configured_secret=configured_secret,
+        ),
+        https_only=is_secure,
+        same_site="none" if CROSS_SITE else "lax",
+    )
+    app_instance.add_middleware(
+        CORSMiddleware,
+        allow_origins=ALLOWED_ORIGINS,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type"],
+    )
+    app_instance.include_router(router)
+    return app_instance
+
+
+app = create_app()

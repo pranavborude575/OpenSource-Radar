@@ -5,10 +5,13 @@ import {
   Bookmark,
   BookmarkCheck,
   Building2,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Clock,
   ExternalLink,
   Filter,
+  HelpCircle,
   Loader2,
   MessageSquare,
   RotateCcw,
@@ -61,6 +64,13 @@ function GsocScopeBadge({ gsoc, year }) {
   )
 }
 
+const SORT_LABELS = [
+  { id: 'score', label: 'Explainable Score' },
+  { id: 'updated', label: 'Recently Updated' },
+  { id: 'newest', label: 'Newest Issues' },
+  { id: 'comments_asc', label: 'Fewest Comments' },
+]
+
 export default function DiscoverView({ catalog, savedIds, onToggleSave, onAnalyzeIssue }) {
   const [filters, setFilters] = useState({
     kind: 'All',
@@ -69,6 +79,9 @@ export default function DiscoverView({ catalog, savedIds, onToggleSave, onAnalyz
     mode: 'general',
     year: 2026,
     q: '',
+    sort_by: 'score',
+    hide_stale: false,
+    hide_risky: false,
   })
   const [results, setResults] = useState(null)
   const [loading, setLoading] = useState(true)
@@ -76,6 +89,7 @@ export default function DiscoverView({ catalog, savedIds, onToggleSave, onAnalyz
   const [showOrgs, setShowOrgs] = useState(false)
   const [showQuery, setShowQuery] = useState(false)
   const [gsocRepoScope, setGsocRepoScope] = useState('all')
+  const [expandedReasons, setExpandedReasons] = useState(() => new Set())
 
   const reqCounterRef = useRef(0)
   const abortRef = useRef(null)
@@ -141,10 +155,22 @@ export default function DiscoverView({ catalog, savedIds, onToggleSave, onAnalyz
       mode: 'general',
       year: 2026,
       q: '',
+      sort_by: 'score',
+      hide_stale: false,
+      hide_risky: false,
     }
     setGsocRepoScope('all')
     setFilters(clean)
     runSearch(clean)
+  }
+
+  function toggleReasonPanel(issueId) {
+    setExpandedReasons((prev) => {
+      const next = new Set(prev)
+      if (next.has(issueId)) next.delete(issueId)
+      else next.add(issueId)
+      return next
+    })
   }
 
   const orgsForSelectedYear = organizations.filter((o) => o.years.includes(Number(filters.year)))
@@ -165,7 +191,7 @@ export default function DiscoverView({ catalog, savedIds, onToggleSave, onAnalyz
               Live Public GitHub Issue Discovery
             </h1>
             <p className="text-xs text-slate-400 mt-0.5">
-              Queries open, unassigned, non-archived public issues directly from GitHub Search API and excludes automated maintenance dashboards.
+              Queries open, unassigned, non-archived public issues with explainable scoring and excludes automated maintenance dashboards.
             </p>
           </div>
 
@@ -309,7 +335,7 @@ export default function DiscoverView({ catalog, savedIds, onToggleSave, onAnalyz
           </div>
 
           <div className="sm:col-span-2 lg:col-span-6 flex flex-wrap items-center justify-between gap-3 pt-1">
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2.5">
               <button
                 type="submit"
                 disabled={loading}
@@ -326,6 +352,56 @@ export default function DiscoverView({ catalog, savedIds, onToggleSave, onAnalyz
                 <RotateCcw className="h-3.5 w-3.5" />
                 Reset
               </button>
+
+              <div className="flex items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-950 px-2.5 py-1.5">
+                <label htmlFor="sort-select" className="text-xs text-slate-400">
+                  Sort
+                </label>
+                <select
+                  id="sort-select"
+                  value={filters.sort_by}
+                  onChange={(e) => {
+                    const next = { ...filters, sort_by: e.target.value }
+                    setFilters(next)
+                    runSearch(next)
+                  }}
+                  className="bg-transparent text-xs font-medium text-slate-200 focus:outline-none"
+                >
+                  {SORT_LABELS.map((s) => (
+                    <option key={s.id} value={s.id} className="bg-slate-950">
+                      {s.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <label className="inline-flex items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={filters.hide_stale}
+                  onChange={(e) => {
+                    const next = { ...filters, hide_stale: e.target.checked }
+                    setFilters(next)
+                    runSearch(next)
+                  }}
+                  className="accent-cyan-500"
+                />
+                <span>Hide Stale (&gt;180d)</span>
+              </label>
+
+              <label className="inline-flex items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={filters.hide_risky}
+                  onChange={(e) => {
+                    const next = { ...filters, hide_risky: e.target.checked }
+                    setFilters(next)
+                    runSearch(next)
+                  }}
+                  className="accent-cyan-500"
+                />
+                <span>Hide Risky</span>
+              </label>
             </div>
 
             {filters.mode === 'gsoc' && (
@@ -396,7 +472,10 @@ export default function DiscoverView({ catalog, savedIds, onToggleSave, onAnalyz
       </section>
 
       {error && (
-        <div className="flex items-start gap-3 rounded-2xl border border-rose-500/30 bg-rose-500/10 p-4 text-sm text-rose-200">
+        <div
+          role="alert"
+          className="flex items-start gap-3 rounded-2xl border border-rose-500/30 bg-rose-500/10 p-4 text-sm text-rose-200"
+        >
           <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-rose-400" />
           <div>
             <div className="font-semibold">GitHub Discovery Error</div>
@@ -434,6 +513,11 @@ export default function DiscoverView({ catalog, savedIds, onToggleSave, onAnalyz
               {results.filtered_automated > 0 && (
                 <span className="rounded-md border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-cyan-300">
                   Excluded {results.filtered_automated} automated dashboard/bot issue{results.filtered_automated > 1 ? 's' : ''}
+                </span>
+              )}
+              {results.filtered_stale_or_risky > 0 && (
+                <span className="rounded-md border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-amber-300">
+                  Hidden {results.filtered_stale_or_risky} stale/risky
                 </span>
               )}
               {results.note && <span className="text-amber-300/90">• {results.note}</span>}
@@ -491,13 +575,18 @@ export default function DiscoverView({ catalog, savedIds, onToggleSave, onAnalyz
               <p className="mt-1 text-xs text-slate-400">
                 {filters.mode === 'gsoc' && gsocRepoScope === 'listed' && allItems.length > 0
                   ? 'Switch to "All Org Repos" above or broaden your keyword/language filter.'
-                  : results.note || 'Try widening your contribution type, difficulty, or keyword.'}
+                  : results.note || 'Try widening your contribution type, difficulty, or disabling Hide Stale/Risky.'}
               </p>
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
               {displayedItems.map((issue) => {
                 const isSaved = savedIds.has(String(issue.id))
+                const reasonsOpen = expandedReasons.has(issue.id)
+                const reasons = issue.score_reasons || []
+                const ageDays = issue.activity?.age_days
+                const staleDays = issue.activity?.stale_days
+
                 return (
                   <article
                     key={issue.id}
@@ -536,15 +625,75 @@ export default function DiscoverView({ catalog, savedIds, onToggleSave, onAnalyz
                           ))}
                         </div>
                       )}
+
+                      {/* Honest verification vs unverified status strip */}
+                      <div className="mt-3 flex flex-wrap items-center gap-1.5 text-[10px]">
+                        <span className="inline-flex items-center gap-1 rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-emerald-300">
+                          <CheckCircle2 className="h-2.5 w-2.5" />
+                          {issue.assigned ? 'Assigned Risk' : 'Unassigned'}
+                        </span>
+                        <span className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-slate-400">
+                          <HelpCircle className="h-2.5 w-2.5" />
+                          Duplicates &amp; Policy: Not Checked
+                        </span>
+                        <span className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-slate-400">
+                          Maintainer Approval: Unverified
+                        </span>
+                        {issue.is_stale && (
+                          <span className="inline-flex items-center gap-1 rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-amber-300">
+                            <Clock className="h-2.5 w-2.5" />
+                            Stale ({staleDays}d)
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Explainable Score Reasons */}
+                      {reasons.length > 0 && (
+                        <div className="mt-2.5">
+                          <button
+                            type="button"
+                            onClick={() => toggleReasonPanel(issue.id)}
+                            aria-expanded={reasonsOpen}
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-cyan-300 hover:underline"
+                          >
+                            {reasonsOpen ? 'Hide score evidence' : `Score breakdown (${reasons.length} signals)`}
+                            {reasonsOpen ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+                          </button>
+
+                          {reasonsOpen && (
+                            <ul className="mt-2 space-y-1 rounded-xl border border-slate-800 bg-slate-950/80 p-2.5 text-[11px]">
+                              {reasons.map((r, idx) => (
+                                <li key={idx} className="flex items-start justify-between gap-2">
+                                  <span className="text-slate-300">
+                                    <strong className="font-medium text-slate-100">{r.label}:</strong> {r.evidence}
+                                  </span>
+                                  <span
+                                    className={`shrink-0 font-mono font-semibold ${
+                                      r.delta > 0
+                                        ? 'text-emerald-300'
+                                        : r.delta < 0
+                                          ? 'text-rose-300'
+                                          : 'text-slate-400'
+                                    }`}
+                                  >
+                                    {r.delta > 0 ? `+${r.delta}` : r.delta}
+                                  </span>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      )}
                     </div>
 
                     <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 pt-3">
-                      <div className="flex items-center gap-3 text-xs text-slate-400">
+                      <div className="flex flex-wrap items-center gap-2.5 text-xs text-slate-400">
                         <span className="inline-flex items-center gap-1">
                           <MessageSquare className="h-3.5 w-3.5" />
                           {issue.comments}
                         </span>
                         <span>Updated {formatRelativeDate(issue.updated)}</span>
+                        {ageDays !== null && ageDays !== undefined && <span>• Age {ageDays}d</span>}
                       </div>
 
                       <div className="flex items-center gap-2">
@@ -575,6 +724,7 @@ export default function DiscoverView({ catalog, savedIds, onToggleSave, onAnalyz
                           rel="noreferrer"
                           className="rounded-lg border border-slate-700 bg-slate-950 p-1.5 text-slate-300 hover:border-slate-600 hover:text-white"
                           title="Open issue on GitHub"
+                          aria-label={`Open ${issue.repo}#${issue.number} on GitHub`}
                         >
                           <ExternalLink className="h-3.5 w-3.5" />
                         </a>

@@ -49,6 +49,15 @@ export default function App() {
     [savedIssues],
   )
 
+  async function refreshSaved() {
+    try {
+      const list = await api.listSaved()
+      if (Array.isArray(list)) setSavedIssues(list)
+    } catch {
+      // Non-fatal
+    }
+  }
+
   async function handleToggleSave(issue) {
     setActionError('')
     try {
@@ -61,6 +70,18 @@ export default function App() {
       }
     } catch (err) {
       setActionError(err.message || 'Unable to update saved issue.')
+    }
+  }
+
+  async function handleUpdateStage(issueId, stage) {
+    setActionError('')
+    try {
+      const updated = await api.updateSavedStage(issueId, stage)
+      setSavedIssues((prev) =>
+        prev.map((x) => (String(x.id) === String(issueId) ? updated : x)),
+      )
+    } catch (err) {
+      setActionError(err.message || 'Unable to update pipeline stage.')
     }
   }
 
@@ -97,7 +118,10 @@ export default function App() {
 
       <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6">
         {(authError || actionError) && (
-          <div className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
+          <div
+            role="alert"
+            className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200"
+          >
             <span className="flex items-center gap-2">
               <AlertCircle className="h-4 w-4 shrink-0 text-amber-400" />
               {authError || actionError}
@@ -130,13 +154,16 @@ export default function App() {
             me={me}
             health={health}
             savedIds={savedIds}
+            savedIssues={savedIssues}
             onToggleSave={handleToggleSave}
+            onPlanSaved={refreshSaved}
           />
         )}
 
         {activeTab === 'saved' && (
           <SavedView
             savedIssues={savedIssues}
+            onUpdateStage={handleUpdateStage}
             onRemoveSaved={handleRemoveSaved}
             onAnalyzeIssue={handleAnalyzeIssue}
           />
@@ -148,7 +175,7 @@ export default function App() {
       </main>
 
       <footer className="border-t border-slate-900 bg-slate-950/70 py-4 text-center text-xs text-slate-500">
-        OpenSource Radar • Heuristic scores &amp; AI drafts require human verification • Never auto-submits PRs
+        OpenSource Radar • Explainable heuristics &amp; draft plans require human verification • Never executes repo code or auto-submits PRs
       </footer>
     </div>
   )

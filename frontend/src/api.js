@@ -1,5 +1,13 @@
 const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '')
 
+export const PIPELINE_STAGES = [
+  { id: 'discovered', label: 'Discovered' },
+  { id: 'analyzing', label: 'Analyzing' },
+  { id: 'planned', label: 'Planned' },
+  { id: 'testing', label: 'Testing' },
+  { id: 'ready', label: 'Ready' },
+]
+
 export function apiUrl(path) {
   return `${API_BASE}${path}`
 }
@@ -54,6 +62,11 @@ export const api = {
   },
   listSaved: (options) => request('/api/saved', options),
   saveIssue: (issue) => request('/api/saved', { method: 'POST', body: JSON.stringify(issue) }),
+  updateSavedStage: (issueId, stage) =>
+    request(`/api/saved/${encodeURIComponent(issueId)}/stage`, {
+      method: 'PATCH',
+      body: JSON.stringify({ stage }),
+    }),
   removeSaved: (issueId) => request(`/api/saved/${encodeURIComponent(issueId)}`, { method: 'DELETE' }),
   plan: (payload, options = {}) =>
     request('/api/plan', { method: 'POST', body: JSON.stringify(payload), ...options }),
@@ -71,6 +84,18 @@ export const api = {
 
 export function getGithubLoginUrl() {
   return apiUrl('/api/auth/github')
+}
+
+export function validateRepoFilePath(rawPath) {
+  const path = (rawPath || '').trim().replace(/^\/+/, '')
+  if (!path) return { valid: false, error: 'Enter a repository-relative file path.' }
+  if (path.length > 200) return { valid: false, error: 'Path must be 200 characters or fewer.' }
+  if (path.includes('\\')) return { valid: false, error: 'Use forward slashes (/) in repository paths.' }
+  const parts = path.split('/')
+  if (parts.some((p) => p === '' || p === '.' || p === '..')) {
+    return { valid: false, error: 'Path cannot contain empty segments, ".", or "..".' }
+  }
+  return { valid: true, path }
 }
 
 export function parseRepoRef(input, kind = 'issue') {
@@ -102,7 +127,7 @@ export function formatRelativeDate(iso) {
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return iso
   const diffDays = Math.floor((Date.now() - d.getTime()) / 86400000)
-  if (diffDays === 0) return 'today'
+  if (diffDays <= 0) return 'today'
   if (diffDays === 1) return '1d ago'
   if (diffDays < 30) return `${diffDays}d ago`
   return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })

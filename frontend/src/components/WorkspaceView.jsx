@@ -9,9 +9,11 @@ import {
   ClipboardCheck,
   Copy,
   ExternalLink,
+  FileCode2,
   FileText,
   FolderSearch,
   GitCompare,
+  HelpCircle,
   Loader2,
   Save,
   Search,
@@ -20,7 +22,13 @@ import {
   Sparkles,
   Wrench,
 } from 'lucide-react'
-import { api, formatRelativeDate, parseRepoRef } from '../api'
+import {
+  PIPELINE_STAGES,
+  api,
+  formatRelativeDate,
+  parseRepoRef,
+  validateRepoFilePath,
+} from '../api'
 
 const READINESS_ITEMS = [
   { key: 'policy', label: 'Maintainer guidelines, license & AI policy reviewed', weight: 20 },
@@ -40,12 +48,41 @@ const EMPTY_READINESS = {
   focused: false,
 }
 
+const CHECK_STATUS_LABEL = {
+  verified_clear: { text: 'Verified Clear', cls: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300' },
+  verified_found: { text: 'Verified Found', cls: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300' },
+  verified_present: { text: 'Verified Present', cls: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300' },
+  verified_checked: { text: 'Verified Checked', cls: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300' },
+  verified_listed_repo: { text: 'Listed GSoC Repo', cls: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300' },
+  org_only_unverified_project: { text: 'Org Namespace Only', cls: 'border-slate-600 bg-slate-800 text-slate-300' },
+  partial_search_limited: { text: 'Partial (Rate-Limited)', cls: 'border-amber-500/30 bg-amber-500/10 text-amber-200' },
+  warning_mentions_ai: { text: 'Mentions AI Policy', cls: 'border-amber-500/30 bg-amber-500/10 text-amber-200' },
+  missing_not_found: { text: 'Missing', cls: 'border-amber-500/30 bg-amber-500/10 text-amber-200' },
+  missing_not_detected: { text: 'Missing', cls: 'border-amber-500/30 bg-amber-500/10 text-amber-200' },
+  not_checked: { text: 'Not Checked', cls: 'border-slate-700 bg-slate-900 text-slate-400' },
+  unverified: { text: 'Unverified', cls: 'border-slate-700 bg-slate-900 text-slate-400' },
+  risk_assigned: { text: 'Assigned Risk', cls: 'border-rose-500/30 bg-rose-500/10 text-rose-200' },
+  risk_found: { text: 'Duplicate Risk', cls: 'border-rose-500/30 bg-rose-500/10 text-rose-200' },
+  none: { text: 'N/A', cls: 'border-slate-800 bg-slate-950 text-slate-500' },
+}
+
+function StatusPill({ status }) {
+  const meta = CHECK_STATUS_LABEL[status] || CHECK_STATUS_LABEL.not_checked
+  return (
+    <span className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-medium ${meta.cls}`}>
+      {meta.text}
+    </span>
+  )
+}
+
 export default function WorkspaceView({
   selectedIssue,
   me,
   health,
   savedIds,
+  savedIssues = [],
   onToggleSave,
+  onPlanSaved,
 }) {
   const [lookupInput, setLookupInput] = useState('')
   const [analysis, setAnalysis] = useState(null)
@@ -53,14 +90,21 @@ export default function WorkspaceView({
   const [analysisError, setAnalysisError] = useState('')
 
   const [policyReviewed, setPolicyReviewed] = useState(false)
+  const [includeDraftPatch, setIncludeDraftPatch] = useState(false)
   const [repoFiles, setRepoFiles] = useState([])
   const [filesFilter, setFilesFilter] = useState('')
   const [loadingFiles, setLoadingFiles] = useState(false)
   const [selectedPaths, setSelectedPaths] = useState([])
   const [customPath, setCustomPath] = useState('')
+  const [pathError, setPathError] = useState('')
 
+  const [stage, setStage] = useState('analyzing')
+  const [stageUpdatedAt, setStageUpdatedAt] = useState('')
   const [planMode, setPlanMode] = useState('manual')
   const [planText, setPlanText] = useState('')
+  const [testPlan, setTestPlan] = useState('')
+  const [riskNotes, setRiskNotes] = useState('')
+  const [draftPatch, setDraftPatch] = useState('')
   const [planWarning, setPlanWarning] = useState('')
   const [planning, setPlanning] = useState(false)
   const [planError, setPlanError] = useState('')
@@ -69,11 +113,13 @@ export default function WorkspaceView({
   const [saveMessage, setSaveMessage] = useState('')
 
   const [readinessState, setReadinessState] = useState(EMPTY_READINESS)
+  const [readinessEvidence, setReadinessEvidence] = useState({})
   const [readinessResult, setReadinessResult] = useState({
     score: 0,
     ready: false,
-    basis: 'Self-reported checklist, not independently verified tests.',
+    basis: 'Self-reported checklist with contributor evidence notes, not independently verified tests.',
     missing: READINESS_ITEMS.map((x) => x.key),
+    evidence_count: 0,
   })
 
   const [forkOwner, setForkOwner] = useState('')
@@ -83,6 +129,7 @@ export default function WorkspaceView({
   const [compareError, setCompareError] = useState('')
   const [generatingCompare, setGeneratingCompare] = useState(false)
   const [copiedDraft, setCopiedDraft] = useState(false)
+  const [copiedPatch, setCopiedPatch] = useState(false)
 
   const analysisReqRef = useRef(0)
   const analysisAbortRef = useRef(null)
@@ -98,6 +145,7 @@ export default function WorkspaceView({
     setAnalysis(null)
     setAnalysisError('')
     setPlanError('')
+    setPathError('')
     setPlanWarning('')
     setCompareResult(null)
     setCompareError('')
@@ -116,28 +164,46 @@ export default function WorkspaceView({
       setPrTitle(`Fix #${number}: ${data.title}`)
       setPrBody(`Closes #${number}\n\n## Summary\n- \n\n## Local Verification\n- `)
 
+      const existingSaved = savedIssues.find(
+        (s) => s.repo === repo && Number(s.number) === Number(number),
+      )
+
       try {
         const savedPlanRes = await api.loadSavedPlan(repo, number, { signal: controller.signal })
         if (reqId !== analysisReqRef.current) return
         if (savedPlanRes?.found && savedPlanRes.plan) {
           const p = savedPlanRes.plan
           setPlanMode(p.mode || 'manual')
+          setStage(p.stage || existingSaved?.stage || 'planned')
+          setStageUpdatedAt(p.stage_updated_at || p.updated_at || '')
           setPlanText(p.plan_text || '')
+          setTestPlan(p.test_plan || '')
+          setRiskNotes(p.risk_notes || '')
+          setDraftPatch(p.draft_patch || '')
           setSelectedPaths(p.target_paths || [])
           if (p.pr_title) setPrTitle(p.pr_title)
           if (p.pr_body) setPrBody(p.pr_body)
           if (p.fork_owner) setForkOwner(p.fork_owner)
           if (p.branch) setBranchName(p.branch)
-          if (p.readiness && Object.keys(p.readiness).length > 0) {
-            const merged = { ...EMPTY_READINESS, ...p.readiness }
-            setReadinessState(merged)
-            const r = await api.readiness(merged, { signal: controller.signal })
-            if (reqId === analysisReqRef.current) setReadinessResult(r)
-          }
+          const loadedEvidence = p.readiness_evidence || {}
+          setReadinessEvidence(loadedEvidence)
+          const merged = { ...EMPTY_READINESS, ...(p.readiness || {}) }
+          setReadinessState(merged)
+          const r = await api.readiness(
+            { ...merged, evidence: loadedEvidence },
+            { signal: controller.signal },
+          )
+          if (reqId === analysisReqRef.current) setReadinessResult(r)
         } else {
+          setStage(existingSaved?.stage || 'analyzing')
+          setStageUpdatedAt(existingSaved?.stage_updated_at || '')
           setPlanText('')
+          setTestPlan('')
+          setRiskNotes((data.warnings || []).join('\n'))
+          setDraftPatch('')
           setSelectedPaths([])
           setReadinessState(EMPTY_READINESS)
+          setReadinessEvidence({})
           const r = await api.readiness(EMPTY_READINESS, { signal: controller.signal })
           if (reqId === analysisReqRef.current) setReadinessResult(r)
         }
@@ -194,18 +260,39 @@ export default function WorkspaceView({
 
   function togglePath(path) {
     setSaveMessage('')
+    setPathError('')
+    const check = validateRepoFilePath(path)
+    if (!check.valid) {
+      setPathError(check.error)
+      return
+    }
     setSelectedPaths((prev) => {
-      if (prev.includes(path)) return prev.filter((x) => x !== path)
-      if (prev.length >= 5) return prev
-      return [...prev, path]
+      if (prev.includes(check.path)) return prev.filter((x) => x !== check.path)
+      if (prev.length >= 5) {
+        setPathError('Maximum of 5 context files can be selected.')
+        return prev
+      }
+      return [...prev, check.path]
     })
   }
 
   function addCustomPath() {
-    const clean = customPath.trim().replace(/^\/+/, '')
-    if (!clean || selectedPaths.includes(clean) || selectedPaths.length >= 5) return
+    setPathError('')
+    const check = validateRepoFilePath(customPath)
+    if (!check.valid) {
+      setPathError(check.error)
+      return
+    }
+    if (selectedPaths.includes(check.path)) {
+      setCustomPath('')
+      return
+    }
+    if (selectedPaths.length >= 5) {
+      setPathError('Maximum of 5 context files can be selected.')
+      return
+    }
     setSaveMessage('')
-    setSelectedPaths((prev) => [...prev, clean])
+    setSelectedPaths((prev) => [...prev, check.path])
     setCustomPath('')
   }
 
@@ -221,10 +308,17 @@ export default function WorkspaceView({
         number: analysis.number,
         paths: selectedPaths,
         policy_reviewed: policyReviewed,
+        include_draft_patch: includeDraftPatch,
       })
       setPlanMode(res.mode || 'checklist')
       setPlanText(res.plan || '')
+      if (res.test_plan) setTestPlan(res.test_plan)
+      if (Array.isArray(res.risk_notes) && res.risk_notes.length) {
+        setRiskNotes(res.risk_notes.join('\n'))
+      }
+      if (res.draft_patch !== undefined) setDraftPatch(res.draft_patch || '')
       if (res.warning) setPlanWarning(res.warning)
+      setStage('planned')
     } catch (err) {
       setPlanError(err.message || 'Assisted planning blocked or failed.')
     } finally {
@@ -238,49 +332,114 @@ export default function WorkspaceView({
     setPlanError('')
     setPlanWarning('')
     setSaveMessage('')
+    const targetPaths = selectedPaths.length
+      ? selectedPaths
+      : (analysis.suggested_files || []).slice(0, 3).map((s) => s.path)
+    const testSuggestions = (analysis.suggested_files || [])
+      .filter((s) => s.role === 'test')
+      .map((s) => s.path)
+
     setPlanText(
       `Manual Plan for ${analysis.repo}#${analysis.number}\n\n` +
         `1. Policy Check: Verified ${analysis.guidelines?.path || 'README/repo policies'} and checked ${analysis.duplicate_prs?.length || 0} linked open PRs.\n` +
-        `2. Target Files:\n${(selectedPaths.length ? selectedPaths : ['<locate relevant module>']).map((p) => `   - ${p}`).join('\n')}\n` +
-        `3. Reproduction: Reproduce behavior on fresh branch from '${analysis.default_branch}'.\n` +
+        `2. Target Files:\n${(targetPaths.length ? targetPaths : ['<locate relevant module>']).map((p) => `   - ${p}`).join('\n')}\n` +
+        `3. Reproduction: Reproduce behavior locally on a fresh branch from '${analysis.default_branch}'.\n` +
         `4. Regression Test: Add a failing test before changing implementation.\n` +
         `5. Implementation: Apply minimal focused fix.\n` +
         `6. Local Verification: Run project test suite and linter before diff review.`,
     )
+    setTestPlan(
+      `1. Inspect ${analysis.guidelines?.path || 'project docs'} for exact test/lint commands.\n` +
+        `2. Candidate test files: ${testSuggestions.length ? testSuggestions.join(', ') : '<locate module test file>'}\n` +
+        `3. Verify failing test before change, passing test + clean lint after change.`,
+    )
+    setRiskNotes(
+      [
+        ...(analysis.warnings || []),
+        'Maintainer approval for proposed design is unverified until confirmed in the issue thread.',
+      ].join('\n'),
+    )
+    if (includeDraftPatch) {
+      const p0 = targetPaths[0] || 'path/to/file'
+      setDraftPatch(
+        `# UNEXECUTED DRAFT PATCH PROPOSAL ONLY - NOT TESTED\n--- a/${p0}\n+++ b/${p0}\n@@ -1,1 +1,2 @@\n+# TODO: implement manual fix after local reproduction\n`,
+      )
+    }
+    setStage('planned')
   }
 
   async function handleSavePlan() {
     if (!analysis) return
     setSaveMessage('')
+    setPlanError('')
     try {
-      await api.saveWorkspacePlan(analysis.repo, analysis.number, {
+      const saved = await api.saveWorkspacePlan(analysis.repo, analysis.number, {
         mode: planMode,
+        stage,
+        stage_updated_at: new Date().toISOString(),
         plan_text: planText,
+        test_plan: testPlan,
+        risk_notes: riskNotes,
+        draft_patch: draftPatch,
         target_paths: selectedPaths,
         pr_title: prTitle,
         pr_body: prBody,
         fork_owner: forkOwner,
         branch: branchName,
         readiness: readinessState,
+        readiness_evidence: readinessEvidence,
       })
-      setSaveMessage('Workspace plan & checklist saved.')
+      setStageUpdatedAt(saved.stage_updated_at || saved.updated_at || new Date().toISOString())
+      setSaveMessage('Workspace plan, stage & checklist evidence saved.')
+      onPlanSaved?.()
     } catch (err) {
       setPlanError(err.message || 'Failed to save workspace plan.')
     }
   }
 
-  async function handleReadinessToggle(key) {
+  async function syncReadiness(nextState, nextEvidence) {
     const reqId = ++readinessReqRef.current
-    const next = { ...readinessState, [key]: !readinessState[key] }
-    setReadinessState(next)
-    setCompareResult(null)
-    setSaveMessage('')
     try {
-      const r = await api.readiness(next)
+      const r = await api.readiness({ ...nextState, evidence: nextEvidence })
       if (reqId === readinessReqRef.current) setReadinessResult(r)
     } catch {
       // Keep local UI responsive
     }
+  }
+
+  async function handleReadinessToggle(key) {
+    const nextState = { ...readinessState, [key]: !readinessState[key] }
+    const now = new Date().toISOString()
+    const nextEvidence = {
+      ...readinessEvidence,
+      [key]: {
+        note: (readinessEvidence[key] || {}).note || '',
+        updated_at: now,
+      },
+    }
+    setReadinessState(nextState)
+    setReadinessEvidence(nextEvidence)
+    setCompareResult(null)
+    setSaveMessage('')
+    if (Object.values(nextState).every(Boolean)) {
+      setStage('ready')
+    } else if (nextState.tests || nextState.lint) {
+      setStage('testing')
+    }
+    await syncReadiness(nextState, nextEvidence)
+  }
+
+  async function handleEvidenceNoteChange(key, note) {
+    const nextEvidence = {
+      ...readinessEvidence,
+      [key]: {
+        note,
+        updated_at: new Date().toISOString(),
+      },
+    }
+    setReadinessEvidence(nextEvidence)
+    setSaveMessage('')
+    await syncReadiness(readinessState, nextEvidence)
   }
 
   async function handleBuildCompareUrl() {
@@ -295,7 +454,7 @@ export default function WorkspaceView({
         branch: branchName,
         title: prTitle,
         body: prBody,
-        readiness: readinessState,
+        readiness: { ...readinessState, evidence: readinessEvidence },
         explicit_approval: explicitApproval,
       })
       setCompareResult(res)
@@ -312,6 +471,12 @@ export default function WorkspaceView({
     setTimeout(() => setCopiedDraft(false), 1800)
   }
 
+  function handleCopyPatch() {
+    navigator.clipboard?.writeText(draftPatch)
+    setCopiedPatch(true)
+    setTimeout(() => setCopiedPatch(false), 1800)
+  }
+
   const eligibleForAssisted =
     analysis &&
     analysis.state === 'open' &&
@@ -320,6 +485,7 @@ export default function WorkspaceView({
     Boolean(analysis.guidelines)
 
   const isSaved = analysis ? savedIds.has(String(analysis.id)) : false
+  const suggestedFiles = analysis?.suggested_files || []
 
   return (
     <div className="space-y-6">
@@ -348,7 +514,7 @@ export default function WorkspaceView({
           </button>
         </form>
         {analysisError && (
-          <div className="mt-3 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
+          <div role="alert" className="mt-3 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
             {analysisError}
           </div>
         )}
@@ -361,15 +527,19 @@ export default function WorkspaceView({
             Select or enter an issue to start analysis &amp; planning
           </h2>
           <p className="mt-1 text-xs text-slate-400">
-            Checks duplicate PRs, assignments, contribution guidelines, AI policy notices, and prepares a human-approved GitHub Compare workflow.
+            Inspects duplicate PRs, guidelines, AI policy, file/test suggestions, grounded plans, readiness evidence, and human-approved GitHub Compare links.
           </p>
         </div>
       )}
 
       {analyzing && (
-        <div className="flex items-center justify-center gap-3 rounded-2xl border border-slate-800 bg-slate-900/50 p-12 text-sm text-slate-300">
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex items-center justify-center gap-3 rounded-2xl border border-slate-800 bg-slate-900/50 p-12 text-sm text-slate-300"
+        >
           <Loader2 className="h-5 w-5 animate-spin text-cyan-400" />
-          Inspecting issue, timeline, open PRs, and repository contribution guidelines...
+          Inspecting issue, timeline, open PRs, guidelines, and repository file tree...
         </div>
       )}
 
@@ -416,6 +586,7 @@ export default function WorkspaceView({
                         comments: analysis.comments_count,
                         updated: analysis.updated,
                         summary: (analysis.body || '').slice(0, 300),
+                        stage,
                       })
                     }
                     className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium ${
@@ -443,8 +614,80 @@ export default function WorkspaceView({
                 {analysis.language && <span>Lang: {analysis.language}</span>}
                 {analysis.license && <span>License: {analysis.license}</span>}
                 <span>Assigned: {analysis.assigned ? 'Yes' : 'No'}</span>
-                <span>Verified: {formatRelativeDate(analysis.verified_at)}</span>
+                {analysis.activity?.stale_days !== undefined && analysis.activity?.stale_days !== null && (
+                  <span>Updated {analysis.activity.stale_days}d ago</span>
+                )}
               </div>
+
+              {/* Verification Matrix */}
+              {analysis.checks && (
+                <div className="rounded-xl border border-slate-800 bg-slate-950/75 p-3 space-y-2">
+                  <div className="flex items-center justify-between text-xs font-semibold text-slate-200">
+                    <span className="flex items-center gap-1.5">
+                      <HelpCircle className="h-3.5 w-3.5 text-cyan-400" />
+                      Triage &amp; Verification Status
+                    </span>
+                    <span className="text-[11px] font-normal text-slate-400">
+                      Distinguishes verified vs missing/partial checks
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-3">
+                    <div className="flex items-center justify-between gap-1 rounded bg-slate-900 px-2 py-1">
+                      <span className="text-slate-400">Assignee</span>
+                      <StatusPill status={analysis.checks.assignment} />
+                    </div>
+                    <div className="flex items-center justify-between gap-1 rounded bg-slate-900 px-2 py-1">
+                      <span className="text-slate-400">Dup PRs</span>
+                      <StatusPill status={analysis.checks.duplicate_prs} />
+                    </div>
+                    <div className="flex items-center justify-between gap-1 rounded bg-slate-900 px-2 py-1">
+                      <span className="text-slate-400">Guidelines</span>
+                      <StatusPill status={analysis.checks.guidelines} />
+                    </div>
+                    <div className="flex items-center justify-between gap-1 rounded bg-slate-900 px-2 py-1">
+                      <span className="text-slate-400">AI Policy</span>
+                      <StatusPill status={analysis.checks.ai_policy} />
+                    </div>
+                    <div className="flex items-center justify-between gap-1 rounded bg-slate-900 px-2 py-1">
+                      <span className="text-slate-400">License</span>
+                      <StatusPill status={analysis.checks.license} />
+                    </div>
+                    <div className="flex items-center justify-between gap-1 rounded bg-slate-900 px-2 py-1">
+                      <span className="text-slate-400">Approval</span>
+                      <StatusPill status={analysis.checks.maintainer_approval} />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Score Breakdown */}
+              {analysis.score_reasons?.length > 0 && (
+                <div className="rounded-xl border border-slate-800 bg-slate-950/75 p-3 space-y-1.5">
+                  <div className="text-xs font-semibold text-slate-200">
+                    Explainable Score Breakdown ({analysis.score}/100)
+                  </div>
+                  <ul className="space-y-1 text-[11px]">
+                    {analysis.score_reasons.map((r, i) => (
+                      <li key={i} className="flex items-start justify-between gap-2">
+                        <span className="text-slate-300">
+                          <strong className="text-slate-100">{r.label}:</strong> {r.evidence}
+                        </span>
+                        <span
+                          className={`shrink-0 font-mono font-semibold ${
+                            r.delta > 0
+                              ? 'text-emerald-300'
+                              : r.delta < 0
+                                ? 'text-rose-300'
+                                : 'text-slate-400'
+                          }`}
+                        >
+                          {r.delta > 0 ? `+${r.delta}` : r.delta}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
 
               {analysis.gsoc && (
                 <div
@@ -587,25 +830,52 @@ export default function WorkspaceView({
             </article>
           </div>
 
-          {/* RIGHT COLUMN: Planning, Readiness & Approval Gate */}
+          {/* RIGHT COLUMN: Suggestions, Planning, Pipeline, Readiness & Approval */}
           <div className="space-y-4 lg:col-span-6">
             <section className="rounded-2xl border border-slate-800 bg-slate-900/75 p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h2 className="flex items-center gap-2 text-base font-semibold text-white">
                     <Sparkles className="h-4 w-4 text-cyan-400" />
-                    Manual &amp; Assisted Planning
+                    Actionable File Suggestions &amp; Planning
                   </h2>
                   <p className="text-xs text-slate-400">
                     {health?.gemini
                       ? 'Gemini + LangGraph enabled for eligible issues, or author manually.'
-                      : 'Gemini API key optional — uses deterministic checklist + manual editor.'}
+                      : 'Gemini API key optional — uses grounded manual plan + editor.'}
                   </p>
                 </div>
-                <span className="rounded-md border border-slate-700 bg-slate-950 px-2 py-0.5 font-mono text-[11px] text-cyan-300">
-                  Mode: {planMode}
-                </span>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-950 px-2 py-1 text-xs text-slate-300">
+                    <span className="text-[11px] text-slate-400">Stage:</span>
+                    <select
+                      aria-label="Workspace pipeline stage"
+                      value={stage}
+                      onChange={(e) => {
+                        setSaveMessage('')
+                        setStage(e.target.value)
+                      }}
+                      className="bg-transparent text-xs font-medium text-cyan-300 focus:outline-none"
+                    >
+                      {PIPELINE_STAGES.map((s) => (
+                        <option key={s.id} value={s.id} className="bg-slate-950">
+                          {s.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <span className="rounded-md border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px] text-cyan-300">
+                    Mode: {planMode}
+                  </span>
+                </div>
               </div>
+
+              {stageUpdatedAt && (
+                <div className="text-[11px] text-slate-400">
+                  Last saved stage timestamp: {formatRelativeDate(stageUpdatedAt)} ({stageUpdatedAt})
+                </div>
+              )}
 
               {analysis.ai_policy_warning && (
                 <div className="flex items-start gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
@@ -628,10 +898,12 @@ export default function WorkspaceView({
                 </span>
               </label>
 
-              <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 space-y-2.5">
+              {/* Suggested Public Source & Test Files */}
+              <div className="rounded-xl border border-slate-800 bg-slate-950/75 p-3 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs font-medium text-slate-300">
-                    Context Files ({selectedPaths.length}/5 selected)
+                  <span className="flex items-center gap-1.5 text-xs font-semibold text-slate-200">
+                    <FileCode2 className="h-3.5 w-3.5 text-cyan-400" />
+                    Suggested Source &amp; Test Paths ({selectedPaths.length}/5 selected)
                   </span>
                   <button
                     type="button"
@@ -644,17 +916,87 @@ export default function WorkspaceView({
                     ) : (
                       <FolderSearch className="h-3.5 w-3.5 text-cyan-400" />
                     )}
-                    Browse Repo Files
+                    Browse Repo Tree
                   </button>
                 </div>
 
+                {suggestedFiles.length > 0 ? (
+                  <div className="space-y-1.5">
+                    {suggestedFiles.map((s) => {
+                      const active = selectedPaths.includes(s.path)
+                      return (
+                        <div
+                          key={s.path}
+                          className={`flex flex-wrap items-start justify-between gap-2 rounded-lg border p-2 text-xs ${
+                            active
+                              ? 'border-cyan-500/40 bg-cyan-500/10'
+                              : 'border-slate-800 bg-slate-900/70'
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                                  s.role === 'test'
+                                    ? 'bg-emerald-500/15 text-emerald-300'
+                                    : s.role === 'docs'
+                                      ? 'bg-indigo-500/15 text-indigo-300'
+                                      : 'bg-cyan-500/15 text-cyan-300'
+                                }`}
+                              >
+                                {s.role}
+                              </span>
+                              <code className="truncate font-mono text-[11px] text-slate-100">
+                                {s.path}
+                              </code>
+                            </div>
+                            <p className="mt-1 text-[11px] text-slate-400">
+                              {s.reasons.join(' • ')}
+                            </p>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <a
+                              href={s.github_url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-300 hover:text-white"
+                              title="View file on GitHub"
+                            >
+                              Source ↗
+                            </a>
+                            <button
+                              type="button"
+                              onClick={() => togglePath(s.path)}
+                              className={`rounded px-2 py-1 text-[11px] font-semibold ${
+                                active
+                                  ? 'bg-cyan-500 text-slate-950'
+                                  : 'border border-slate-700 bg-slate-950 text-slate-200 hover:border-cyan-500/40'
+                              }`}
+                            >
+                              {active ? 'Selected' : 'Select'}
+                            </button>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-slate-400">
+                    {analysis.tree_status === 'rate_limited'
+                      ? 'Automatic suggestions skipped due to GitHub rate limit. Browse repo tree or enter paths manually below.'
+                      : 'No automatic filename/symbol matches found from issue text. Browse repo tree or add paths manually below.'}
+                  </p>
+                )}
+
                 {repoFiles.length > 0 && (
-                  <div className="space-y-2">
+                  <div className="space-y-2 border-t border-slate-800 pt-2">
                     <input
                       type="text"
                       value={filesFilter}
                       onChange={(e) => setFilesFilter(e.target.value)}
-                      placeholder="Filter loaded paths..."
+                      placeholder="Filter loaded tree paths..."
+                      aria-label="Filter loaded repository paths"
                       className="w-full rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200 focus:border-cyan-500 focus:outline-none"
                     />
                     <div className="max-h-32 overflow-y-auto space-y-1 pr-1">
@@ -688,7 +1030,8 @@ export default function WorkspaceView({
                     type="text"
                     value={customPath}
                     onChange={(e) => setCustomPath(e.target.value)}
-                    placeholder="Add path manually, e.g. src/app.py"
+                    placeholder="Manual override: e.g. src/app.py"
+                    aria-label="Manual repository file path override"
                     className="flex-1 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs font-mono text-slate-200 focus:border-cyan-500 focus:outline-none"
                   />
                   <button
@@ -696,9 +1039,15 @@ export default function WorkspaceView({
                     onClick={addCustomPath}
                     className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200 hover:border-slate-600"
                   >
-                    Add
+                    Add Path
                   </button>
                 </div>
+
+                {pathError && (
+                  <p role="alert" className="text-[11px] text-rose-300">
+                    {pathError}
+                  </p>
+                )}
 
                 {selectedPaths.length > 0 && (
                   <div className="flex flex-wrap gap-1.5">
@@ -716,6 +1065,16 @@ export default function WorkspaceView({
                   </div>
                 )}
               </div>
+
+              <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={includeDraftPatch}
+                  onChange={(e) => setIncludeDraftPatch(e.target.checked)}
+                  className="accent-cyan-500"
+                />
+                <span>Include optional unexecuted candidate draft patch proposal</span>
+              </label>
 
               <div className="flex flex-wrap items-center gap-2">
                 <button
@@ -753,7 +1112,7 @@ export default function WorkspaceView({
               </div>
 
               {planError && (
-                <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
+                <div role="alert" className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
                   {planError}
                 </div>
               )}
@@ -763,7 +1122,7 @@ export default function WorkspaceView({
                 </div>
               )}
               {saveMessage && (
-                <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-2.5 text-xs text-emerald-200">
+                <div role="status" className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-2.5 text-xs text-emerald-200">
                   {saveMessage}
                 </div>
               )}
@@ -774,7 +1133,7 @@ export default function WorkspaceView({
                 </label>
                 <textarea
                   id="plan-editor"
-                  rows={8}
+                  rows={7}
                   value={planText}
                   onChange={(e) => {
                     setSaveMessage('')
@@ -784,6 +1143,75 @@ export default function WorkspaceView({
                   className="w-full rounded-xl border border-slate-700 bg-slate-950 p-3 font-mono text-xs leading-relaxed text-slate-200 placeholder:text-slate-600 focus:border-cyan-500 focus:outline-none"
                 />
               </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="test-plan-editor" className="mb-1 block text-xs font-medium text-slate-300">
+                    Test Plan
+                  </label>
+                  <textarea
+                    id="test-plan-editor"
+                    rows={4}
+                    value={testPlan}
+                    onChange={(e) => {
+                      setSaveMessage('')
+                      setTestPlan(e.target.value)
+                    }}
+                    placeholder="Document exact test files & local commands..."
+                    className="w-full rounded-xl border border-slate-700 bg-slate-950 p-2.5 font-mono text-[11px] text-slate-200 placeholder:text-slate-600 focus:border-cyan-500 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="risk-notes-editor" className="mb-1 block text-xs font-medium text-slate-300">
+                    Risk &amp; Policy Notes
+                  </label>
+                  <textarea
+                    id="risk-notes-editor"
+                    rows={4}
+                    value={riskNotes}
+                    onChange={(e) => {
+                      setSaveMessage('')
+                      setRiskNotes(e.target.value)
+                    }}
+                    placeholder="Track edge cases, license, AI policy & maintainer notes..."
+                    className="w-full rounded-xl border border-slate-700 bg-slate-950 p-2.5 font-mono text-[11px] text-slate-200 placeholder:text-slate-600 focus:border-cyan-500 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              {(draftPatch || includeDraftPatch) && (
+                <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-amber-200">
+                      Candidate Draft Patch Proposal — UNEXECUTED DRAFT ONLY
+                    </span>
+                    {draftPatch && (
+                      <button
+                        type="button"
+                        onClick={handleCopyPatch}
+                        className="inline-flex items-center gap-1 text-[11px] text-cyan-300 hover:underline"
+                      >
+                        <Copy className="h-3 w-3" />
+                        {copiedPatch ? 'Copied patch!' : 'Copy draft patch'}
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-amber-200/80">
+                    Not compiled, tested, or applied. Review line-by-line and test locally before committing.
+                  </p>
+                  <textarea
+                    aria-label="Unexecuted candidate draft patch"
+                    rows={5}
+                    value={draftPatch}
+                    onChange={(e) => {
+                      setSaveMessage('')
+                      setDraftPatch(e.target.value)
+                    }}
+                    placeholder="Run Assisted Plan or Manual Template with draft patch checked..."
+                    className="w-full rounded-lg border border-slate-800 bg-slate-950 p-2.5 font-mono text-[11px] text-amber-100 placeholder:text-slate-600 focus:border-amber-400 focus:outline-none"
+                  />
+                </div>
+              )}
 
               <div className="grid grid-cols-1 gap-3">
                 <div>
@@ -829,9 +1257,9 @@ export default function WorkspaceView({
               </div>
             </section>
 
-            {/* READINESS CHECKLIST */}
+            {/* READINESS CHECKLIST WITH EVIDENCE NOTES & TIMESTAMPS */}
             <section className="rounded-2xl border border-slate-800 bg-slate-900/75 p-5 space-y-4">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h2 className="flex items-center gap-2 text-base font-semibold text-white">
                     <ClipboardCheck className="h-4 w-4 text-emerald-400" />
@@ -839,15 +1267,20 @@ export default function WorkspaceView({
                   </h2>
                   <p className="text-xs text-slate-400">{readinessResult.basis}</p>
                 </div>
-                <span
-                  className={`rounded-full px-3 py-1 text-xs font-semibold ${
-                    readinessResult.ready
-                      ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40'
-                      : 'bg-slate-800 text-slate-300'
-                  }`}
-                >
-                  {readinessResult.score}% Ready
-                </span>
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] text-slate-400">
+                    {readinessResult.evidence_count || 0}/6 with evidence
+                  </span>
+                  <span
+                    className={`rounded-full px-3 py-1 text-xs font-semibold ${
+                      readinessResult.ready
+                        ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40'
+                        : 'bg-slate-800 text-slate-300'
+                    }`}
+                  >
+                    {readinessResult.score}% Ready
+                  </span>
+                </div>
               </div>
 
               <div className="h-2 w-full overflow-hidden rounded-full bg-slate-950">
@@ -859,24 +1292,45 @@ export default function WorkspaceView({
                 />
               </div>
 
-              <div className="space-y-2">
-                {READINESS_ITEMS.map((item) => (
-                  <label
-                    key={item.key}
-                    className="flex items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-950/80 px-3 py-2 text-xs text-slate-200 cursor-pointer hover:border-slate-700"
-                  >
-                    <span className="flex items-center gap-2.5">
+              <div className="space-y-2.5">
+                {READINESS_ITEMS.map((item) => {
+                  const checked = Boolean(readinessState[item.key])
+                  const ev = readinessEvidence[item.key] || {}
+                  return (
+                    <div
+                      key={item.key}
+                      className="rounded-xl border border-slate-800 bg-slate-950/80 px-3 py-2.5 space-y-2"
+                    >
+                      <label className="flex items-center justify-between gap-3 text-xs text-slate-200 cursor-pointer">
+                        <span className="flex items-center gap-2.5">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => handleReadinessToggle(item.key)}
+                            className="h-4 w-4 accent-emerald-500"
+                          />
+                          <span>{item.label}</span>
+                        </span>
+                        <span className="flex items-center gap-2 shrink-0">
+                          {ev.updated_at && (
+                            <span className="text-[10px] text-slate-400">
+                              {formatRelativeDate(ev.updated_at)}
+                            </span>
+                          )}
+                          <span className="font-mono text-[11px] text-slate-400">+{item.weight}%</span>
+                        </span>
+                      </label>
                       <input
-                        type="checkbox"
-                        checked={Boolean(readinessState[item.key])}
-                        onChange={() => handleReadinessToggle(item.key)}
-                        className="h-4 w-4 accent-emerald-500"
+                        type="text"
+                        value={ev.note || ''}
+                        onChange={(e) => handleEvidenceNoteChange(item.key, e.target.value)}
+                        placeholder={`Evidence note for ${item.key} (e.g. command output or file checked)`}
+                        aria-label={`Evidence note for ${item.label}`}
+                        className="w-full rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-200 placeholder:text-slate-600 focus:border-cyan-500 focus:outline-none"
                       />
-                      {item.label}
-                    </span>
-                    <span className="font-mono text-[11px] text-slate-400">+{item.weight}%</span>
-                  </label>
-                ))}
+                    </div>
+                  )
+                })}
               </div>
             </section>
 
@@ -888,7 +1342,7 @@ export default function WorkspaceView({
                   Explicit Review &amp; GitHub Compare Gate
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-400">
-                  OpenSource Radar NEVER automatically submits PRs or contacts maintainers. After pushing your reviewed branch to your fork, generate a Compare URL to open GitHub&apos;s PR preview.
+                  OpenSource Radar NEVER automatically commits, forks, contacts maintainers, or submits PRs. After pushing your reviewed branch to your fork, generate a Compare URL to open GitHub&apos;s PR preview.
                 </p>
               </div>
 
@@ -960,7 +1414,7 @@ export default function WorkspaceView({
               </button>
 
               {compareError && (
-                <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
+                <div role="alert" className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
                   {compareError}
                 </div>
               )}

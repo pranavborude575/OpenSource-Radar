@@ -4,6 +4,7 @@ dist/
 __pycache__/
 .pytest_cache/
 .env
+.radar-session-key
 *.db
 *.db-shm
 *.db-wal

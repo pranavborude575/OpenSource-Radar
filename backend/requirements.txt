@@ -1,0 +1,9 @@
+fastapi
+uvicorn[standard]
+httpx
+python-dotenv
+itsdangerous
+pytest
+langgraph
+google-genai
+celery[redis]

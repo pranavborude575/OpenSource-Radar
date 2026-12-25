@@ -2134,13 +2134,13 @@ def test_registration_validation_argon2_email_verification_and_missing_smtp(monk
 
     # CSRF protection: missing token -> 403
     client_no_csrf = TestClient(app)
-    assert client_no_csrf.post("/api/auth/login", json={"email": "a@b.com", "password": "x"}).status_code == 403
+    assert client_no_csrf.post("/api/auth/login", json={"email": "csrf-test@example.com", "password": "x"}).status_code == 403
 
     # Disallowed Origin -> 403
     assert (
         client.post(
             "/api/auth/login",
-            json={"email": "a@b.com", "password": "x"},
+            json={"email": "csrf-test@example.com", "password": "x"},
             headers={"X-CSRF-Token": csrf, "Origin": "https://evil.example"},
         ).status_code
         == 403
@@ -2148,8 +2148,8 @@ def test_registration_validation_argon2_email_verification_and_missing_smtp(monk
 
     # Validation: bad email, mismatched password, weak password
     assert client.post("/api/auth/register", json={"full_name": "Pranav", "email": "not-an-email", "password": "StrongPass9!", "confirm_password": "StrongPass9!"}).status_code == 400
-    assert client.post("/api/auth/register", json={"full_name": "Pranav", "email": "p@gmail.com", "password": "StrongPass9!", "confirm_password": "Different9!"}).status_code == 400
-    assert client.post("/api/auth/register", json={"full_name": "Pranav", "email": "p@gmail.com", "password": "weak", "confirm_password": "weak"}).status_code == 400
+    assert client.post("/api/auth/register", json={"full_name": "Pranav", "email": "radar-auth-test-1@example.com", "password": "StrongPass9!", "confirm_password": "Different9!"}).status_code == 400
+    assert client.post("/api/auth/register", json={"full_name": "Pranav", "email": "radar-auth-test-1@example.com", "password": "weak", "confirm_password": "weak"}).status_code == 400
 
     # Without email delivery configured: honest setup status, never auto-verified, never fake login, forgot-password returns 503
     for evar in ("EMAIL_PROVIDER", "RESEND_API_KEY", "RESEND_FROM", "SMTP_HOST", "SMTP_FROM"):
@@ -2158,7 +2158,7 @@ def test_registration_validation_argon2_email_verification_and_missing_smtp(monk
         "/api/auth/register",
         json={
             "full_name": "Alice Dev",
-            "email": "Alice@gmail.com",
+            "email": "Radar-auth-test-2@example.com",
             "password": "StrongPassword9!",
             "confirm_password": "StrongPassword9!",
         },
@@ -2170,7 +2170,7 @@ def test_registration_validation_argon2_email_verification_and_missing_smtp(monk
     assert "token" not in reg_data
 
     # Password stored strictly as salted Argon2id hash (never plaintext)
-    rec = store.get_user_by_email("alice@gmail.com")
+    rec = store.get_user_by_email("radar-auth-test-2@example.com")
     assert rec is not None
     assert rec["password_hash"].startswith("$argon2id$")
     assert "StrongPassword9!" not in rec["password_hash"]
@@ -2179,12 +2179,12 @@ def test_registration_validation_argon2_email_verification_and_missing_smtp(monk
     # Unverified account cannot log in (403)
     unver_login = client.post(
         "/api/auth/login",
-        json={"email": "alice@gmail.com", "password": "StrongPassword9!"},
+        json={"email": "radar-auth-test-2@example.com", "password": "StrongPassword9!"},
     )
     assert unver_login.status_code == 403
 
     # Forgot password without SMTP returns honest 503 instead of simulating sent email
-    assert client.post("/api/auth/forgot-password", json={"email": "alice@gmail.com"}).status_code == 503
+    assert client.post("/api/auth/forgot-password", json={"email": "radar-auth-test-2@example.com"}).status_code == 503
 
     # Duplicate email registration is rejected (409)
     assert (
@@ -2192,7 +2192,7 @@ def test_registration_validation_argon2_email_verification_and_missing_smtp(monk
             "/api/auth/register",
             json={
                 "full_name": "Alice Clone",
-                "email": "ALICE@gmail.com",
+                "email": "Radar-auth-test-2@example.com",
                 "password": "AnotherPassword9!",
                 "confirm_password": "AnotherPassword9!",
             },
@@ -2206,7 +2206,7 @@ def test_registration_validation_argon2_email_verification_and_missing_smtp(monk
     monkeypatch.setenv("SMTP_FROM", "noreply@example.com")
     monkeypatch.setattr(main, "send_auth_email", lambda to, subj, body: sent_emails.append((to, subj, body)) or True)
 
-    res_resend = client.post("/api/auth/resend-verification", json={"email": "alice@gmail.com"})
+    res_resend = client.post("/api/auth/resend-verification", json={"email": "radar-auth-test-2@example.com"})
     assert res_resend.status_code == 200
     assert len(sent_emails) == 1
     from urllib.parse import parse_qs, urlparse
@@ -2220,10 +2220,10 @@ def test_registration_validation_argon2_email_verification_and_missing_smtp(monk
     assert client.post("/api/auth/verify-email", json={"token": verify_tok}).status_code == 400
 
     # Wrong password rejected (401)
-    assert client.post("/api/auth/login", json={"email": "alice@gmail.com", "password": "WrongPassword9!"}).status_code == 401
+    assert client.post("/api/auth/login", json={"email": "radar-auth-test-2@example.com", "password": "WrongPassword9!"}).status_code == 401
 
     # Valid verified login succeeds and unlocks protected endpoints
-    ok_login = client.post("/api/auth/login", json={"email": "alice@gmail.com", "password": "StrongPassword9!"})
+    ok_login = client.post("/api/auth/login", json={"email": "radar-auth-test-2@example.com", "password": "StrongPassword9!"})
     assert ok_login.status_code == 200
     assert client.get("/api/me").json()["authenticated"] is True
     assert client.get("/api/saved").status_code == 200
@@ -2241,13 +2241,13 @@ def test_password_reset_rate_limit_and_session_invalidation(monkeypatch):
     monkeypatch.setenv("SMTP_FROM", "noreply@example.com")
     monkeypatch.setattr(main, "send_auth_email", lambda to, subj, body: sent_emails.append((to, subj, body)) or True)
 
-    cl = _make_authenticated_client(email="resetme@gmail.com", password="OldPassword9!")
+    cl = _make_authenticated_client(email="radar-auth-test-3@example.com", password="OldPassword9!")
     # Open second active session that MUST be revoked upon password reset
-    cl2 = _make_authenticated_client(email="resetme@gmail.com", password="OldPassword9!")
+    cl2 = _make_authenticated_client(email="radar-auth-test-3@example.com", password="OldPassword9!")
     assert cl2.get("/api/me").json()["authenticated"] is True
 
     # Request reset
-    fp = cl.post("/api/auth/forgot-password", json={"email": "resetme@gmail.com"})
+    fp = cl.post("/api/auth/forgot-password", json={"email": "radar-auth-test-3@example.com"})
     assert fp.status_code == 200
     assert len(sent_emails) == 1
     from urllib.parse import parse_qs, urlparse
@@ -2276,14 +2276,14 @@ def test_password_reset_rate_limit_and_session_invalidation(monkeypatch):
 
     # Old password fails, new password succeeds
     _with_csrf(cl)
-    assert cl.post("/api/auth/login", json={"email": "resetme@gmail.com", "password": "OldPassword9!"}).status_code == 401
-    assert cl.post("/api/auth/login", json={"email": "resetme@gmail.com", "password": "NewPassword9!"}).status_code == 200
+    assert cl.post("/api/auth/login", json={"email": "radar-auth-test-3@example.com", "password": "OldPassword9!"}).status_code == 401
+    assert cl.post("/api/auth/login", json={"email": "radar-auth-test-3@example.com", "password": "NewPassword9!"}).status_code == 200
 
     # Rate limiter blocks brute-force login attempts with 429 (limit=10 per email/window, 11th blocked)
     for _ in range(10):
-        res = cl.post("/api/auth/login", json={"email": "brute@gmail.com", "password": "WrongPassword9!"})
+        res = cl.post("/api/auth/login", json={"email": "radar-auth-test-4@example.com", "password": "WrongPassword9!"})
         assert res.status_code == 401
-    throttled = cl.post("/api/auth/login", json={"email": "brute@gmail.com", "password": "WrongPassword9!"})
+    throttled = cl.post("/api/auth/login", json={"email": "radar-auth-test-4@example.com", "password": "WrongPassword9!"})
     assert throttled.status_code == 429
     assert "Retry-After" in throttled.headers
 
@@ -2335,7 +2335,7 @@ def test_preserve_v3_google_data_no_auto_email_merge_and_explicit_link(monkeypat
             "aud": "g-cid",
             "sub": "legacy-sub-777",
             "nonce": qs1["nonce"][0],
-            "email": "v3owner@gmail.com",
+            "email": "radar-auth-test-5@example.com",
             "email_verified": True,
             "name": "V3 Owner",
         },
@@ -2345,8 +2345,8 @@ def test_preserve_v3_google_data_no_auto_email_merge_and_explicit_link(monkeypat
     assert len(saved_v3) == 1 and saved_v3[0]["id"] == 7701
     assert cl_v3.get("/api/plans/django/django/7701").json()["plan"]["plan_text"] == "Preserved plan"
 
-    # 2. Password account with email `sep@gmail.com` saves item #801; Google login with same email does NOT auto-merge
-    cl_pw = _make_authenticated_client(email="sep@gmail.com", password="StrongPassword9!")
+    # 2. Password account with email `radar-auth-test-6@example.com` saves item #801; Google login with same email does NOT auto-merge
+    cl_pw = _make_authenticated_client(email="radar-auth-test-6@example.com", password="StrongPassword9!")
     assert (
         cl_pw.post(
             "/api/saved",
@@ -2372,7 +2372,7 @@ def test_preserve_v3_google_data_no_auto_email_merge_and_explicit_link(monkeypat
             "aud": "g-cid",
             "sub": "google-sep-999",
             "nonce": qs2["nonce"][0],
-            "email": "sep@gmail.com",
+            "email": "radar-auth-test-6@example.com",
             "email_verified": True,
             "name": "Sep",
         },
@@ -2385,7 +2385,7 @@ def test_preserve_v3_google_data_no_auto_email_merge_and_explicit_link(monkeypat
     assert auto_res.status_code in (302, 307)
     assert "auth_error=" in auto_res.headers["location"]
     assert cl_attacker_google.get("/api/me").json()["authenticated"] is False
-    assert store.get_user_by_email("sep@gmail.com")["google_sub"] is None
+    assert store.get_user_by_email("radar-auth-test-6@example.com")["google_sub"] is None
 
     # 3. Explicit verified link while signed into password account succeeds and keeps saved item #801
     loc3 = cl_pw.get("/api/auth/google?intent=link", follow_redirects=False).headers["location"]
@@ -2398,7 +2398,7 @@ def test_preserve_v3_google_data_no_auto_email_merge_and_explicit_link(monkeypat
             "aud": "g-cid",
             "sub": "google-sep-999",
             "nonce": qs3["nonce"][0],
-            "email": "sep@gmail.com",
+            "email": "radar-auth-test-6@example.com",
             "email_verified": True,
             "name": "Sep",
         },
@@ -2458,7 +2458,7 @@ def test_persistent_session_survives_restart_with_encrypted_github_token_and_sup
             "aud": "g-cid",
             "sub": "sub-persist-v5",
             "nonce": g_qs["nonce"][0],
-            "email": "persist-v5@gmail.com",
+            "email": "radar-auth-test-7@example.com",
             "email_verified": True,
             "name": "Persist User",
         },

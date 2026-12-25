@@ -40,36 +40,99 @@ OpenSource Radar helps contributors find beginner-friendly open-source issues on
 ## Local Setup
 
 ### Prerequisites
-- Python 3.13+ (existing virtualenv at `backend/.venv`)
-- Node.js 20+ / `npm`
+
+- Python 3.13+ and pip
+- Node.js 20+ and npm
+- Your own Google OAuth application, or an email provider configured for account
+  verification. Radar starts without optional integration credentials, but
+  protected features require sign-in; email accounts remain pending until
+  verified. GitHub OAuth, Gemini, Supabase and Redis are optional.
+
+Clone the repository:
+
+```bash
+git clone https://github.com/pranavborude575/OpenSource-Radar.git
+cd OpenSource-Radar
+```
 
 ### 1. Backend (FastAPI)
 
-Create your local configuration file (never committed):
+From the repository root, create a fresh virtual environment, install the
+dependencies and copy the example configuration:
+
+**Windows PowerShell**
 
 ```powershell
-Copy-Item backend\.env.example backend\.env
-```
-
-Fill only the integrations you want to enable (unconfigured SMTP or OAuth shows honest setup instructions instead of faking success):
-
-```powershell
-# Start FastAPI backend on localhost:8000 (from repository root)
 cd backend
-..\backend\.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000 --reload
+py -3.13 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+Copy-Item .env.example .env
 ```
 
-- **Local Session Signing Key**: When `SESSION_SECRET` is unset on local HTTP (`BACKEND_URL=http://localhost:8000`), `main.py` atomically persists a 256-bit key once in `backend/.radar-session-key` (excluded by `.gitignore`). In HTTPS production (`BACKEND_URL=https://...`), `SESSION_SECRET` is strictly required.
+**macOS / Linux**
+
+```bash
+cd backend
+python3.13 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+cp .env.example .env
+```
+
+Configure your own sign-in integration in `backend/.env` using the instructions
+below. Never commit that file or share its values. Start the backend from the
+`backend/` directory:
+
+```powershell
+# Windows PowerShell
+.\.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000 --reload
+```
+
+```bash
+# macOS / Linux
+.venv/bin/python -m uvicorn main:app --host 127.0.0.1 --port 8000 --reload
+```
+
+When `SESSION_SECRET` is unset for local HTTP (`BACKEND_URL=http://localhost:8000`),
+the backend generates and persists a 256-bit signing key in the ignored
+`backend/.radar-session-key` file. HTTPS production requires an explicit
+`SESSION_SECRET`.
 
 ### 2. Frontend (React + Vite + Tailwind)
 
-```powershell
+In a second terminal, from the repository root:
+
+```bash
 cd frontend
-npm.cmd install
-npm.cmd run dev
+npm ci
+npm run dev
 ```
 
-Open **`http://localhost:5173`** (keep the frontend URL host aligned with `FRONTEND_URL` and `BACKEND_URL` so HTTP-only cookies work across OAuth callback redirects). Vite proxies `/api/*` to `http://127.0.0.1:8000`.
+On Windows, use `npm.cmd` instead if your PowerShell execution policy prevents
+`npm` from running. Open **http://localhost:5173**. Vite proxies `/api/*` to
+`http://127.0.0.1:8000`; keep the hostname consistent with `FRONTEND_URL` and
+`BACKEND_URL` for session cookies and OAuth callbacks. The backend health endpoint
+is at `http://localhost:8000/api/health`.
+
+### 3. Run tests and build
+
+In `backend/`, run:
+
+```bash
+# macOS / Linux
+.venv/bin/python -m pytest -v test_radar.py
+```
+
+```powershell
+# Windows PowerShell
+.\.venv\Scripts\python.exe -m pytest -v test_radar.py
+```
+
+In `frontend/`, run:
+
+```bash
+npm test
+npm run build
+```
 
 ---
 
@@ -109,6 +172,8 @@ Open **`http://localhost:5173`** (keep the frontend URL host aligned with `FRONT
 - **Render (`render.yaml`)**: Set `FRONTEND_URL`, `BACKEND_URL`, `SESSION_SECRET` (plus optional `SESSION_ENCRYPTION_KEY`), `EMAIL_PROVIDER=resend` + `RESEND_API_KEY` + `RESEND_FROM`, and desired OAuth/Gemini/Supabase env vars (`sync: false` keeps secrets out of git). HTTPS sets `https_only=True` and `same_site="none"` for cross-origin frontends.
 - **Vercel (`vercel.json`)**: Builds `frontend/dist`. Configure `VITE_API_URL=https://<your-render-service>.onrender.com`.
 
+> **Self-hosting or deploying a fork?** The linked live demo and the `/api/*` rewrite in the checked-in `vercel.json` currently refer to the original Radar deployment. Before deploying your own fork, replace that rewrite destination with **your own** backend URL (or configure and use your own separate-origin API URL without the original rewrite). Do not send a fork's user data or credentials to the original project's API. Use your own Render service, OAuth apps, mail provider and database; the demo credentials are not shared.
+
 ---
 
 ## Recorded Verification Results
@@ -124,3 +189,9 @@ Open **`http://localhost:5173`** (keep the frontend URL host aligned with `FRONT
   1. Run [`backend/migrations/v5_sessions.sql`](backend/migrations/v5_sessions.sql) once in your live Supabase SQL Editor (`Table Editor > public.radar_users` remains unchanged; `public.radar_sessions` will persist sessions for production).
   2. Set `EMAIL_PROVIDER=resend`, `RESEND_API_KEY`, and `RESEND_FROM` in `backend/.env` / Render environment variables (plus `SESSION_ENCRYPTION_KEY` if desired) for live verification & password-reset emails.
   3. Set live `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` and `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` in `backend/.env` / Render if authenticating real OAuth flows locally or in production.
+
+---
+
+## Contributing and license
+
+Radar's original source is released under the [MIT License](LICENSE). Contributions are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md) for development and AI contribution guidelines, [SECURITY.md](SECURITY.md) for private vulnerability reporting, and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for dependency licensing information.

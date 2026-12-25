@@ -262,7 +262,7 @@ describe('OpenSource Radar V4 Auth & UI', () => {
           csrf_token: 'csrf-tok-123',
           provider: authed ? 'email' : null,
           name: authed ? 'Pranav' : null,
-          email: authed ? 'pranav@gmail.com' : null,
+          email: authed ? 'radar-ui-test-user@example.com' : null,
           email_verified: authed,
           has_password: authed,
           google_linked: false,
@@ -332,7 +332,7 @@ describe('OpenSource Radar V4 Auth & UI', () => {
     fireEvent.click(screen.getByRole('button', { name: /Create Account/i }))
     expect(screen.getByText(/never enter your actual Google password/i)).toBeInTheDocument()
     fireEvent.change(screen.getByLabelText(/Full name/i), { target: { value: 'Pranav' } })
-    fireEvent.change(screen.getByLabelText(/Email address/i), { target: { value: 'pranav@gmail.com' } })
+    fireEvent.change(screen.getByLabelText(/Email address/i), { target: { value: 'radar-ui-test-user@example.com' } })
     fireEvent.change(screen.getByLabelText(/Create Radar password/i), { target: { value: 'StrongPass9!' } })
     fireEvent.change(screen.getByLabelText(/^Confirm password$/i), { target: { value: 'Mismatch9!' } })
     fireEvent.click(screen.getByRole('button', { name: /Create Account/i }))
@@ -347,14 +347,14 @@ describe('OpenSource Radar V4 Auth & UI', () => {
     // Back to Sign In -> check Forgot Password -> Sign In valid credentials
     fireEvent.click(screen.getByRole('button', { name: /Sign In/i }))
     fireEvent.click(screen.getByRole('button', { name: /Forgot password\?/i }))
-    fireEvent.change(screen.getByLabelText(/Account email address/i), { target: { value: 'pranav@gmail.com' } })
+    fireEvent.change(screen.getByLabelText(/Account email address/i), { target: { value: 'radar-ui-test-user@example.com' } })
     fireEvent.click(screen.getByRole('button', { name: /Send Reset Link/i }))
     await waitFor(() => {
       expect(screen.getByText(/SMTP email delivery is not configured/i)).toBeInTheDocument()
     })
 
     fireEvent.click(screen.getByRole('button', { name: /Back to Sign In/i }))
-    fireEvent.change(screen.getByLabelText(/Email address/i), { target: { value: 'pranav@gmail.com' } })
+    fireEvent.change(screen.getByLabelText(/Email address/i), { target: { value: 'radar-ui-test-user@example.com' } })
     fireEvent.change(screen.getByLabelText(/^Password$/i), { target: { value: 'WrongPass9!' } })
     fireEvent.click(screen.getByRole('button', { name: /^Sign In$/i }))
     await waitFor(() => {
@@ -384,7 +384,7 @@ describe('OpenSource Radar V4 Auth & UI', () => {
           csrf_token: 'csrf-2',
           provider: 'google',
           name: 'Pranav',
-          email: 'pranav@gmail.com',
+          email: 'radar-ui-test-user@example.com',
           email_verified: true,
           google_linked: true,
           github_connected: false,
@@ -458,7 +458,7 @@ describe('OpenSource Radar V4 Auth & UI', () => {
           csrf_token: 'csrf-3',
           provider: 'email',
           name: 'Pranav',
-          email: 'pranav@gmail.com',
+          email: 'radar-ui-test-user@example.com',
           email_verified: true,
           google_linked: false,
           has_password: true,
@@ -695,7 +695,7 @@ describe('OpenSource Radar V4 Auth & UI', () => {
           csrf_token: 'csrf-5',
           provider: 'email',
           name: 'Pranav',
-          email: 'pranav@gmail.com',
+          email: 'radar-ui-test-user@example.com',
           email_verified: true,
           github_connected: false,
         },
@@ -750,7 +750,7 @@ describe('OpenSource Radar V4 Auth & UI', () => {
             csrf_token: authed ? 'csrf-v5-initial' : 'csrf-v5-fresh',
             provider: authed ? 'google' : null,
             name: authed ? 'Pranav' : null,
-            email: authed ? 'pranav@gmail.com' : null,
+            email: authed ? 'radar-ui-test-user@example.com' : null,
             email_verified: authed,
             google_linked: authed,
             github_connected: authed,
@@ -823,7 +823,7 @@ describe('OpenSource Radar V4 Auth & UI', () => {
     expect(screen.queryByRole('navigation', { name: /Primary navigation/i })).not.toBeInTheDocument()
 
     // Signing back in fetches a fresh CSRF token rather than reusing cleared cache
-    fireEvent.change(screen.getByLabelText(/Email address/i), { target: { value: 'pranav@gmail.com' } })
+    fireEvent.change(screen.getByLabelText(/Email address/i), { target: { value: 'radar-ui-test-user@example.com' } })
     fireEvent.change(screen.getByLabelText(/^Password$/i), { target: { value: 'StrongPass9!' } })
     fireEvent.click(screen.getByRole('button', { name: /^Sign In$/i }))
     await waitFor(() => {

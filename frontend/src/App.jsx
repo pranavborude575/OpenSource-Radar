@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState } from 'react'
-import { AlertCircle } from 'lucide-react'
+import { AlertCircle, Loader2 } from 'lucide-react'
 import { api } from './api'
+import AccountView from './components/AccountView'
 import ContributionsView from './components/ContributionsView'
 import DiscoverView from './components/DiscoverView'
 import Header from './components/Header'
+import LoginView from './components/LoginView'
 import SavedView from './components/SavedView'
 import WorkspaceView from './components/WorkspaceView'
 
@@ -11,7 +13,9 @@ export default function App() {
   const [activeTab, setActiveTab] = useState('discover')
   const [health, setHealth] = useState(null)
   const [catalog, setCatalog] = useState(null)
-  const [me, setMe] = useState({ connected: false })
+  const [me, setMe] = useState({ authenticated: false, connected: false, github_connected: false })
+  const [authChecked, setAuthChecked] = useState(false)
+  const [demoMode, setDemoMode] = useState(false)
   const [savedIssues, setSavedIssues] = useState([])
   const [selectedIssue, setSelectedIssue] = useState(null)
   const [authError, setAuthError] = useState('')
@@ -21,7 +25,7 @@ export default function App() {
     const params = new URLSearchParams(window.location.search)
     const err = params.get('auth_error')
     if (err) {
-      setAuthError(`GitHub sign-in returned: ${err}`)
+      setAuthError(`Sign-in returned: ${err}`)
       window.history.replaceState({}, '', window.location.pathname)
     }
 
@@ -30,15 +34,15 @@ export default function App() {
         const [h, cat, m, s] = await Promise.all([
           api.health().catch(() => null),
           api.catalog().catch(() => null),
-          api.me().catch(() => ({ connected: false })),
+          api.me().catch(() => ({ authenticated: false, connected: false, github_connected: false })),
           api.listSaved().catch(() => []),
         ])
         if (h) setHealth(h)
         if (cat) setCatalog(cat)
         if (m) setMe(m)
         if (Array.isArray(s)) setSavedIssues(s)
-      } catch {
-        // Individual catches preserve resilient startup
+      } finally {
+        setAuthChecked(true)
       }
     }
     bootstrap()
@@ -101,8 +105,53 @@ export default function App() {
   }
 
   async function handleLogout() {
-    await api.logout()
-    setMe({ connected: false })
+    setActionError('')
+    try {
+      await api.logout()
+      setMe({ authenticated: false, connected: false, github_connected: false })
+      setDemoMode(false)
+      setSavedIssues([])
+      setActiveTab('discover')
+    } catch (err) {
+      setActionError(err.message || 'Unable to sign out cleanly.')
+    }
+  }
+
+  async function handleDisconnectGithub() {
+    setActionError('')
+    try {
+      await api.disconnectGithub()
+      setMe((prev) => ({
+        ...prev,
+        github_connected: false,
+        connected: false,
+        github: null,
+        login: null,
+        avatar: null,
+      }))
+    } catch (err) {
+      setActionError(err.message || 'Unable to disconnect GitHub.')
+    }
+  }
+
+  if (!authChecked) {
+    return (
+      <div className="min-h-screen flex items-center justify-center text-sm text-slate-300 gap-2.5">
+        <Loader2 className="h-5 w-5 animate-spin text-cyan-400" />
+        <span>Loading OpenSource Radar...</span>
+      </div>
+    )
+  }
+
+  if (!me?.authenticated && !demoMode) {
+    return (
+      <LoginView
+        health={health}
+        authError={authError}
+        onDismissAuthError={() => setAuthError('')}
+        onEnterDemo={() => setDemoMode(true)}
+      />
+    )
   }
 
   return (
@@ -114,6 +163,7 @@ export default function App() {
         me={me}
         health={health}
         onLogout={handleLogout}
+        onOpenLogin={() => setDemoMode(false)}
       />
 
       <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6">
@@ -170,7 +220,23 @@ export default function App() {
         )}
 
         {activeTab === 'contributions' && (
-          <ContributionsView me={me} health={health} />
+          <ContributionsView
+            me={me}
+            health={health}
+            onAnalyzeIssue={handleAnalyzeIssue}
+            onDisconnectGithub={handleDisconnectGithub}
+            onOpenAccount={() => setActiveTab('account')}
+          />
+        )}
+
+        {activeTab === 'account' && (
+          <AccountView
+            me={me}
+            health={health}
+            onLogout={handleLogout}
+            onDisconnectGithub={handleDisconnectGithub}
+            onOpenLogin={() => setDemoMode(false)}
+          />
         )}
       </main>
 

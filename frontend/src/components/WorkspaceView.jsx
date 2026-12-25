@@ -23,6 +23,7 @@ import {
   Wrench,
 } from 'lucide-react'
 import {
+  ELIGIBILITY_META,
   PIPELINE_STAGES,
   api,
   formatRelativeDate,
@@ -56,6 +57,7 @@ const CHECK_STATUS_LABEL = {
   verified_listed_repo: { text: 'Listed GSoC Repo', cls: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300' },
   org_only_unverified_project: { text: 'Org Namespace Only', cls: 'border-slate-600 bg-slate-800 text-slate-300' },
   partial_search_limited: { text: 'Partial (Rate-Limited)', cls: 'border-amber-500/30 bg-amber-500/10 text-amber-200' },
+  partial_supplemental: { text: 'Supplemental Doc Only', cls: 'border-amber-500/30 bg-amber-500/10 text-amber-200' },
   warning_mentions_ai: { text: 'Mentions AI Policy', cls: 'border-amber-500/30 bg-amber-500/10 text-amber-200' },
   missing_not_found: { text: 'Missing', cls: 'border-amber-500/30 bg-amber-500/10 text-amber-200' },
   missing_not_detected: { text: 'Missing', cls: 'border-amber-500/30 bg-amber-500/10 text-amber-200' },
@@ -482,7 +484,7 @@ export default function WorkspaceView({
     analysis.state === 'open' &&
     !analysis.assigned &&
     (!analysis.duplicate_prs || analysis.duplicate_prs.length === 0) &&
-    Boolean(analysis.guidelines)
+    (analysis.primary_contributing_found ?? Boolean(analysis.guidelines))
 
   const isSaved = analysis ? savedIds.has(String(analysis.id)) : false
   const suggestedFiles = analysis?.suggested_files || []
@@ -619,6 +621,32 @@ export default function WorkspaceView({
                 )}
               </div>
 
+              {/* Evidence-Backed Eligibility Card */}
+              {analysis.eligibility && (
+                <div
+                  className={`rounded-xl border p-3.5 space-y-2 ${
+                    (ELIGIBILITY_META[analysis.eligibility.status] || ELIGIBILITY_META.needs_review).cls
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold">
+                    <span>Contribution Eligibility: {analysis.eligibility.label}</span>
+                    <span className="font-mono text-[10px] uppercase opacity-80">
+                      {analysis.eligibility.basis}
+                    </span>
+                  </div>
+                  <ul className="space-y-1 text-[11px]">
+                    {(analysis.eligibility.reasons || []).map((reason, idx) => (
+                      <li key={idx} className="flex items-start gap-2">
+                        <span className="rounded bg-slate-950/60 px-1.5 py-0.5 font-mono text-[10px] uppercase shrink-0">
+                          {reason.source}
+                        </span>
+                        <span>{reason.summary}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
               {/* Verification Matrix */}
               {analysis.checks && (
                 <div className="rounded-xl border border-slate-800 bg-slate-950/75 p-3 space-y-2">
@@ -743,6 +771,32 @@ export default function WorkspaceView({
                 </div>
               )}
 
+              {((analysis.claimed_in_comments?.length || 0) > 0 ||
+                (analysis.unresolved_design_signals?.length || 0) > 0) && (
+                <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3.5 space-y-2 text-xs text-rose-100">
+                  <div className="font-semibold text-rose-200">
+                    Comment Thread Risk Signals (Read-Only Data)
+                  </div>
+                  {(analysis.claimed_in_comments || []).map((sig, idx) => (
+                    <div key={`c-${idx}`} className="rounded bg-slate-950/60 p-2 text-[11px]">
+                      <span className="font-semibold">Claimed signal by @{sig.author}:</span>{' '}
+                      <span className="text-slate-300">{sig.excerpt}</span>{' '}
+                      {sig.url && (
+                        <a href={sig.url} target="_blank" rel="noreferrer" className="text-cyan-300 underline">
+                          Comment ↗
+                        </a>
+                      )}
+                    </div>
+                  ))}
+                  {(analysis.unresolved_design_signals || []).map((sig, idx) => (
+                    <div key={`d-${idx}`} className="rounded bg-slate-950/60 p-2 text-[11px]">
+                      <span className="font-semibold">Unresolved design/approval by @{sig.author}:</span>{' '}
+                      <span className="text-slate-300">{sig.excerpt}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               <div>
                 <h2 className="mb-1.5 text-xs font-semibold uppercase tracking-wider text-slate-400">
                   Duplicate / Linked Open PRs ({analysis.duplicate_prs?.length || 0})
@@ -783,7 +837,7 @@ export default function WorkspaceView({
                 <div className="mb-1.5 flex items-center justify-between">
                   <h2 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-400">
                     <FileText className="h-3.5 w-3.5" />
-                    Contribution Guidelines
+                    Discovered Guidelines &amp; AI Policies
                   </h2>
                   {analysis.guidelines && (
                     <a
@@ -797,12 +851,37 @@ export default function WorkspaceView({
                   )}
                 </div>
                 {analysis.guidelines ? (
-                  <div className="max-h-56 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950 p-3.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-slate-300">
-                    {analysis.guidelines.text}
+                  <div className="space-y-2">
+                    {analysis.guidelines.sources?.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {analysis.guidelines.sources.map((src) => (
+                          <a
+                            key={src.path}
+                            href={src.url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-200 hover:border-cyan-500/40"
+                          >
+                            <span className="font-mono">{src.path}</span>
+                            <span className="rounded bg-slate-800 px-1 text-[9px] uppercase text-slate-400">
+                              {src.kind}
+                            </span>
+                            {src.mentions_ai && (
+                              <span className="rounded bg-amber-500/20 px-1 text-[9px] font-semibold text-amber-200">
+                                AI Policy
+                              </span>
+                            )}
+                          </a>
+                        ))}
+                      </div>
+                    )}
+                    <div className="max-h-56 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950 p-3.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-slate-300">
+                      {analysis.guidelines.text}
+                    </div>
                   </div>
                 ) : (
                   <div className="rounded-xl border border-slate-800 bg-slate-950 p-3 text-xs text-slate-400">
-                    No standard CONTRIBUTING file found. Assisted AI planning is intentionally disabled; review README manually and use Manual Planning.
+                    No CONTRIBUTING, AGENTS.md, or README policy documentation found. Assisted AI planning is disabled; review repository manually.
                   </div>
                 )}
               </div>

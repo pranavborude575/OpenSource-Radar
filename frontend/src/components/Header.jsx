@@ -9,9 +9,9 @@ import {
   LogOut,
   Radar,
   ShieldCheck,
+  UserCheck,
   Wrench,
 } from 'lucide-react'
-import { getGithubLoginUrl } from '../api'
 import OAuthSetupPanel from './OAuthSetupPanel'
 
 const TABS = [
@@ -19,11 +19,21 @@ const TABS = [
   { id: 'workspace', label: 'Analyze & Plan', icon: Wrench },
   { id: 'saved', label: 'Saved', icon: Bookmark },
   { id: 'contributions', label: 'PRs & Reviews', icon: GitPullRequest },
+  { id: 'account', label: 'Account', icon: UserCheck },
 ]
 
-export default function Header({ activeTab, onTabChange, savedCount, me, health, onLogout }) {
+export default function Header({
+  activeTab,
+  onTabChange,
+  savedCount,
+  me,
+  health,
+  onLogout,
+  onOpenLogin,
+}) {
   const [openPopover, setOpenPopover] = useState(null)
-  const oauthConfigured = Boolean(health?.github_oauth)
+  const googleConfigured = Boolean(health?.google_oauth)
+  const githubConfigured = Boolean(health?.github_oauth)
 
   function togglePopover(name) {
     setOpenPopover((prev) => (prev === name ? null : name))
@@ -47,7 +57,7 @@ export default function Header({ activeTab, onTabChange, savedCount, me, health,
               </span>
             </div>
             <p className="text-xs text-slate-400">
-              AI Contribution Copilot — live triage, safe planning &amp; review gate
+              AI Contribution Copilot — evidence-backed triage &amp; review gate
             </p>
           </div>
         </div>
@@ -107,9 +117,15 @@ export default function Header({ activeTab, onTabChange, savedCount, me, health,
                     </dd>
                   </div>
                   <div className="flex justify-between">
-                    <dt>GitHub OAuth</dt>
-                    <dd className={oauthConfigured ? 'text-emerald-400' : 'text-amber-300'}>
-                      {oauthConfigured ? 'Configured' : 'Not configured'}
+                    <dt>Google OIDC</dt>
+                    <dd className={googleConfigured ? 'text-emerald-400' : 'text-amber-300'}>
+                      {googleConfigured ? 'Configured' : 'Not configured'}
+                    </dd>
+                  </div>
+                  <div className="flex justify-between">
+                    <dt>GitHub Link (read:user)</dt>
+                    <dd className={githubConfigured ? 'text-emerald-400' : 'text-amber-300'}>
+                      {githubConfigured ? 'Configured' : 'Not configured'}
                     </dd>
                   </div>
                   <div className="flex justify-between">
@@ -124,70 +140,64 @@ export default function Header({ activeTab, onTabChange, savedCount, me, health,
                       {health?.supabase ? 'Supabase Postgres' : 'Local SQLite'}
                     </dd>
                   </div>
-                  <div className="flex justify-between">
-                    <dt>Celery / Redis</dt>
-                    <dd className="text-slate-300">
-                      {health?.redis ? 'REDIS_URL set' : 'Optional worker'}
-                    </dd>
-                  </div>
                 </dl>
               </div>
             )}
           </div>
 
-          {me?.connected ? (
+          {me?.authenticated ? (
             <div className="flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1">
-              {me.avatar && (
+              {me.picture && (
                 <img
-                  src={me.avatar}
-                  alt={me.login}
+                  src={me.picture}
+                  alt={me.name || 'Google user'}
                   className="h-6 w-6 rounded-full border border-slate-700"
                 />
               )}
               <span className="max-w-28 truncate text-xs font-medium text-slate-200">
-                @{me.login}
+                {me.name || me.email}
               </span>
+              {me.github_connected && (
+                <span className="hidden sm:inline-flex items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                  <Github className="h-3 w-3" />
+                  @{me.github?.login}
+                </span>
+              )}
               <button
                 type="button"
                 onClick={onLogout}
                 className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-rose-300"
-                title="Disconnect GitHub"
+                title="Sign Out"
+                aria-label="Sign Out"
               >
                 <LogOut className="h-3.5 w-3.5" />
               </button>
             </div>
-          ) : oauthConfigured ? (
-            <a
-              href={getGithubLoginUrl()}
-              className="flex items-center gap-1.5 rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-3 py-1.5 text-xs font-semibold text-cyan-200 transition hover:bg-cyan-500/20"
-            >
-              <Github className="h-3.5 w-3.5" />
-              <span>Connect GitHub</span>
-            </a>
           ) : (
             <div className="relative flex items-center gap-1.5">
               <button
                 type="button"
-                disabled
-                title="GitHub OAuth is disabled until configured in backend/.env"
-                className="flex cursor-not-allowed items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-500"
+                onClick={onOpenLogin}
+                className="flex items-center gap-1.5 rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-2.5 py-1.5 text-xs font-semibold text-cyan-200 transition hover:bg-cyan-500/20"
               >
-                <Github className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Connect GitHub</span>
+                <UserCheck className="h-3.5 w-3.5" />
+                <span>Sign In</span>
               </button>
-              <button
-                type="button"
-                onClick={() => togglePopover('oauth')}
-                aria-expanded={openPopover === 'oauth'}
-                className="flex items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/20"
-              >
-                <KeyRound className="h-3.5 w-3.5" />
-                <span>OAuth Setup</span>
-              </button>
+              {(!googleConfigured || !githubConfigured) && (
+                <button
+                  type="button"
+                  onClick={() => togglePopover('oauth')}
+                  aria-expanded={openPopover === 'oauth'}
+                  className="flex items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/20"
+                >
+                  <KeyRound className="h-3.5 w-3.5" />
+                  <span>OAuth Setup</span>
+                </button>
+              )}
 
               {openPopover === 'oauth' && (
-                <div className="absolute right-0 top-full z-40 mt-2 w-80 sm:w-96 shadow-2xl">
-                  <OAuthSetupPanel health={health} compact />
+                <div className="absolute right-0 top-full z-40 mt-2 w-80 sm:w-96 space-y-2 shadow-2xl">
+                  <OAuthSetupPanel health={health} provider={googleConfigured ? 'github' : 'google'} compact />
                 </div>
               )}
             </div>

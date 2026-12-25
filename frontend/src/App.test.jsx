@@ -38,8 +38,13 @@ const MOCK_CATALOG = {
 
 const MOCK_HEALTH_NO_OAUTH = {
   status: 'ok',
+  google_oauth: false,
+  google_callback_url: 'http://localhost:8000/api/auth/google/callback',
+  google_origin: 'http://localhost:5173',
+  google_required_env: ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET', 'FRONTEND_URL', 'BACKEND_URL'],
   github_oauth: false,
   oauth_callback_url: 'http://localhost:8000/api/auth/callback',
+  github_scope: 'read:user',
   oauth_required_env: ['GITHUB_CLIENT_ID', 'GITHUB_CLIENT_SECRET', 'FRONTEND_URL', 'BACKEND_URL'],
   gemini: false,
   supabase: false,
@@ -63,6 +68,18 @@ const MOCK_ISSUE = {
   is_stale: false,
   is_risky: false,
   activity: { age_days: 12, stale_days: 2, comments: 2 },
+  eligibility: {
+    status: 'needs_review',
+    label: 'Needs Review (Heuristic Only)',
+    basis: 'discovery_heuristic_only',
+    reasons: [
+      {
+        kind: 'missing',
+        source: 'discovery',
+        summary: 'Initial heuristic only — duplicate PRs, comments, guidelines, license, and maintainer approval have not been checked yet.',
+      },
+    ],
+  },
   checks: {
     assignment: 'verified_clear',
     duplicate_prs: 'not_checked',
@@ -136,6 +153,8 @@ const MOCK_ANALYSIS = {
   labels: ['bug', 'good first issue'],
   assigned: false,
   duplicate_prs: [],
+  claimed_in_comments: [],
+  unresolved_design_signals: [],
   suggested_files: [
     {
       path: 'django/db/models/query.py',
@@ -154,12 +173,26 @@ const MOCK_ANALYSIS = {
   ],
   tree_status: 'verified',
   comments: [],
-  guidelines: { path: 'CONTRIBUTING.md', url: 'https://github.com/django/django', text: 'Run pytest.' },
+  guidelines: {
+    path: 'CONTRIBUTING.md',
+    url: 'https://github.com/django/django',
+    text: 'Run pytest.',
+    sources: [{ path: 'CONTRIBUTING.md', url: 'https://github.com/django/django', kind: 'contributing', mentions_ai: false }],
+  },
+  primary_contributing_found: true,
   ai_policy_warning: false,
   warnings: [],
   score: 80,
   score_reasons: MOCK_ISSUE.score_reasons,
   activity: { age_days: 12, stale_days: 2, comments: 2 },
+  eligibility: {
+    status: 'potentially_eligible',
+    label: 'Potentially Eligible (Approval Unverified)',
+    basis: 'deep_analysis',
+    reasons: [
+      { kind: 'verified', source: 'deep_analysis', summary: 'Open, unassigned, no linked PRs, CONTRIBUTING and license present.' },
+    ],
+  },
   checks: {
     assignment: 'verified_clear',
     duplicate_prs: 'verified_clear',
@@ -219,12 +252,12 @@ describe('helpers', () => {
 })
 
 describe('OpenSource Radar UI', () => {
-  it('shows explainable score reasons, verification status, sort/hide controls, and disabled OAuth setup', async () => {
+  it('renders Google Sign-In landing page with setup details and allows entering Public Discovery Demo', async () => {
     const discoverCalls = []
     mockFetch([
       ['/api/health', MOCK_HEALTH_NO_OAUTH],
       ['/api/catalog', MOCK_CATALOG],
-      ['/api/me', { connected: false }],
+      ['/api/me', { authenticated: false, connected: false, github_connected: false }],
       ['/api/saved', []],
       [
         '/api/discover',
@@ -245,25 +278,111 @@ describe('OpenSource Radar UI', () => {
     render(<App />)
 
     await waitFor(() => {
+      expect(screen.getByText('Google Sign-In Setup Required')).toBeInTheDocument()
+    })
+    expect(screen.getByRole('button', { name: /Sign in with Google \(Not Configured\)/i })).toBeDisabled()
+    expect(screen.getByText('http://localhost:8000/api/auth/google/callback')).toBeInTheDocument()
+    expect(screen.getByText('GOOGLE_CLIENT_ID')).toBeInTheDocument()
+
+    // Enter Public Discovery Demo
+    fireEvent.click(screen.getByRole('button', { name: /Continue with Public Discovery Demo/i }))
+
+    await waitFor(() => {
       expect(screen.getByText('Improve ORM error message')).toBeInTheDocument()
     })
 
-    // Login disabled + OAuth Setup panel
-    expect(screen.getByRole('button', { name: /Connect GitHub/i })).toBeDisabled()
-    fireEvent.click(screen.getByRole('button', { name: /OAuth Setup/i }))
-    expect(screen.getByText('GitHub OAuth Setup Required')).toBeInTheDocument()
-
-    // Honest triage status + expandable score breakdown
+    // Shows heuristic score vs conservative Needs Review eligibility pill
+    expect(screen.getByText('Heuristic 80')).toBeInTheDocument()
+    expect(screen.getByText('Needs Review (Heuristic Only)')).toBeInTheDocument()
     expect(screen.getByText(/Duplicates & Policy: Not Checked/i)).toBeInTheDocument()
     expect(screen.getByText(/Maintainer Approval: Unverified/i)).toBeInTheDocument()
+
     fireEvent.click(screen.getByRole('button', { name: /Score breakdown/i }))
     expect(screen.getByText(/Maintainer label 'good first issue' present/i)).toBeInTheDocument()
 
-    // Sort & hide stale toggles pass parameters to /api/discover
     fireEvent.change(screen.getByLabelText(/Sort/i), { target: { value: 'comments_asc' } })
     fireEvent.click(screen.getByLabelText(/Hide Stale/i))
     await waitFor(() => {
       expect(discoverCalls.some((u) => u.includes('sort_by=comments_asc') && u.includes('hide_stale=true'))).toBe(true)
+    })
+  })
+
+  it('shows authenticated Google account, optional GitHub dashboard overview, and disconnect flow', async () => {
+    mockFetch([
+      ['/api/health', { ...MOCK_HEALTH_NO_OAUTH, google_oauth: true, github_oauth: true }],
+      ['/api/catalog', MOCK_CATALOG],
+      [
+        '/api/me',
+        {
+          authenticated: true,
+          provider: 'google',
+          sub: 'sub-pranav-123',
+          name: 'Pranav',
+          email: 'pranav@example.com',
+          email_verified: true,
+          github_connected: true,
+          connected: true,
+          login: 'pranav-gh',
+          github: { login: 'pranav-gh', public_repos: 2 },
+        },
+      ],
+      ['/api/saved', []],
+      ['/api/discover', { items: [MOCK_ISSUE], total: 1, filtered_automated: 0, note: '', query: '' }],
+      [
+        '/api/github/overview',
+        {
+          google_authenticated: true,
+          github_connected: true,
+          profile: { login: 'pranav-gh', name: 'Pranav', public_repos: 2, followers: 5 },
+          languages: ['Python'],
+          repos: [
+            {
+              full_name: 'pranav-gh/demo',
+              name: 'demo',
+              html_url: 'https://github.com/pranav-gh/demo',
+              language: 'Python',
+              stars: 3,
+              open_issues: 1,
+            },
+          ],
+          prs: [
+            {
+              repo: 'django/django',
+              number: 91,
+              title: 'Fix typo in docs',
+              url: 'https://github.com/django/django/pull/91',
+              state: 'merged',
+              updated: '2026-12-20T00:00:00Z',
+            },
+          ],
+          counts: { open: 0, merged: 1, closed: 0 },
+          opportunities: [MOCK_ISSUE],
+          opportunities_note: 'Filtered for Python based on your public repositories.',
+        },
+      ],
+      ['/api/auth/github/disconnect', { ok: true, github_connected: false }],
+    ])
+
+    render(<App />)
+
+    // Authenticated Google user skips LoginView directly into app
+    await waitFor(() => expect(screen.getByText('Pranav')).toBeInTheDocument())
+    expect(screen.getByText('@pranav-gh')).toBeInTheDocument()
+
+    // Open PRs & Reviews tab -> shows verified profile, public repos, PRs, and opportunities
+    fireEvent.click(screen.getByRole('button', { name: /PRs & Reviews/i }))
+    await waitFor(() => {
+      expect(screen.getByText('pranav-gh/demo'.split('/')[1])).toBeInTheDocument()
+      expect(screen.getByText('Fix typo in docs')).toBeInTheDocument()
+      expect(screen.getByText('Suitable Contribution Opportunities')).toBeInTheDocument()
+    })
+
+    // Open Account tab -> verify Google Owner ID and disconnect GitHub cleanly
+    fireEvent.click(screen.getByRole('button', { name: /Account/i }))
+    await waitFor(() => expect(screen.getByText(/Owner ID: google:sub-pranav-123/i)).toBeInTheDocument())
+    fireEvent.click(screen.getByRole('button', { name: /Disconnect GitHub/i }))
+    await waitFor(() => {
+      expect(screen.getByRole('link', { name: /Link GitHub Account \(Read-Only\)/i })).toBeInTheDocument()
     })
   })
 
@@ -274,7 +393,7 @@ describe('OpenSource Radar UI', () => {
     mockFetch([
       ['/api/health', MOCK_HEALTH_NO_OAUTH],
       ['/api/catalog', MOCK_CATALOG],
-      ['/api/me', { connected: false }],
+      ['/api/me', { authenticated: false, connected: false, github_connected: false }],
       ['/api/saved', []],
       [
         '/api/discover',
@@ -295,6 +414,9 @@ describe('OpenSource Radar UI', () => {
     ])
 
     render(<App />)
+
+    await waitFor(() => expect(screen.getByRole('button', { name: /Continue with Public Discovery Demo/i })).toBeInTheDocument())
+    fireEvent.click(screen.getByRole('button', { name: /Continue with Public Discovery Demo/i }))
 
     await waitFor(() => expect(screen.getByText('Improve ORM error message')).toBeInTheDocument())
 
@@ -335,9 +457,9 @@ describe('OpenSource Radar UI', () => {
   it('suggests source/test files, validates manual paths, drafts unexecuted patch, tracks readiness evidence, and persists saved pipeline stage', async () => {
     let savedList = [MOCK_ISSUE]
     mockFetch([
-      ['/api/health', { ...MOCK_HEALTH_NO_OAUTH, github_oauth: true }],
+      ['/api/health', { ...MOCK_HEALTH_NO_OAUTH, google_oauth: true, github_oauth: true }],
       ['/api/catalog', MOCK_CATALOG],
-      ['/api/me', { connected: false }],
+      ['/api/me', { authenticated: false, connected: false, github_connected: false }],
       [
         '/api/saved/501/stage',
         (_, opts) => {
@@ -397,7 +519,9 @@ describe('OpenSource Radar UI', () => {
 
     render(<App />)
 
-    // Test Saved tab pipeline stage update
+    await waitFor(() => expect(screen.getByRole('button', { name: /Continue with Public Discovery Demo/i })).toBeInTheDocument())
+    fireEvent.click(screen.getByRole('button', { name: /Continue with Public Discovery Demo/i }))
+
     fireEvent.click(screen.getByRole('button', { name: /Saved/i }))
     await waitFor(() => expect(screen.getByText('Saved Issues & Contribution Pipeline')).toBeInTheDocument())
     fireEvent.change(screen.getByLabelText(/Pipeline stage for django\/django#501/i), {
@@ -405,20 +529,17 @@ describe('OpenSource Radar UI', () => {
     })
     await waitFor(() => expect(screen.getByText(/Testing \(1\)/i)).toBeInTheDocument())
 
-    // Open Workspace
     fireEvent.click(screen.getByRole('button', { name: /Open Workspace/i }))
     await waitFor(() => expect(screen.getByText('django/db/models/query.py')).toBeInTheDocument())
+    expect(screen.getByText(/Contribution Eligibility: Potentially Eligible/i)).toBeInTheDocument()
     expect(screen.getByText('tests/queries/test_query.py')).toBeInTheDocument()
-    expect(screen.getByText('Path referenced directly in issue text')).toBeInTheDocument()
 
-    // Manual path validation rejects traversal
     fireEvent.change(screen.getByLabelText(/Manual repository file path override/i), {
       target: { value: '../secret.txt' },
     })
     fireEvent.click(screen.getByRole('button', { name: /Add Path/i }))
     expect(screen.getByText(/cannot contain empty segments/i)).toBeInTheDocument()
 
-    // Select suggested path + request unexecuted draft patch via assisted plan
     fireEvent.click(screen.getAllByRole('button', { name: /^Select$/i })[0])
     fireEvent.click(screen.getByLabelText(/I have reviewed the repository/i))
     fireEvent.click(screen.getByLabelText(/Include optional unexecuted candidate draft patch proposal/i))
@@ -430,7 +551,6 @@ describe('OpenSource Radar UI', () => {
       )
     })
 
-    // Readiness checklist + evidence note + explicit compare URL approval
     fireEvent.change(screen.getByLabelText(/Your GitHub Username/i), { target: { value: 'pranav' } })
     const checklistLabels = [
       /Maintainer guidelines/i,
@@ -466,11 +586,11 @@ describe('OpenSource Radar UI', () => {
     )
   })
 
-  it('supports read-only public username PR lookup and PR review feedback inspection when OAuth is unconfigured', async () => {
+  it('supports read-only public username PR lookup and PR review feedback inspection when not signed in', async () => {
     mockFetch([
       ['/api/health', MOCK_HEALTH_NO_OAUTH],
       ['/api/catalog', MOCK_CATALOG],
-      ['/api/me', { connected: false }],
+      ['/api/me', { authenticated: false, connected: false, github_connected: false }],
       ['/api/saved', []],
       ['/api/discover', { items: [], total: 0, filtered_automated: 0, note: '', query: '' }],
       [
@@ -516,10 +636,14 @@ describe('OpenSource Radar UI', () => {
     ])
 
     render(<App />)
+
+    await waitFor(() => expect(screen.getByRole('button', { name: /Continue with Public Discovery Demo/i })).toBeInTheDocument())
+    fireEvent.click(screen.getByRole('button', { name: /Continue with Public Discovery Demo/i }))
+
     fireEvent.click(screen.getByRole('button', { name: /PRs & Reviews/i }))
 
     await waitFor(() => expect(screen.getByText('Read-Only Public Username PR Lookup')).toBeInTheDocument())
-    expect(screen.getByRole('button', { name: /Connect GitHub Account/i })).toBeDisabled()
+    expect(screen.getByRole('button', { name: /Link GitHub Account \(Google Sign-In Required\)/i })).toBeDisabled()
 
     fireEvent.change(screen.getByLabelText(/Public GitHub username/i), { target: { value: 'octocat' } })
     fireEvent.click(screen.getByRole('button', { name: /Lookup Public PRs/i }))

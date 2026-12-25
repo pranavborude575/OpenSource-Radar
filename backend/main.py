@@ -1,7 +1,9 @@
 import base64
 import datetime
+import hashlib
 import os
 import secrets
+import time
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlparse
 
@@ -13,6 +15,8 @@ import httpx
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
+from google.auth.transport import requests as google_requests
+from google.oauth2 import id_token as google_id_token
 from pydantic import BaseModel, Field
 from starlette.middleware.sessions import SessionMiddleware
 
@@ -23,12 +27,17 @@ from github_api import (
     TYPES,
     analyze,
     discover,
+    ensure_public_repo,
     gh,
+    has_disallowed_github_scope,
+    is_automated_dashboard,
+    parse_oauth_scopes,
     repo_files,
     safe_branch,
     safe_file_path,
     safe_owner,
     safe_repo,
+    summarize,
 )
 from gsoc import ORGS, UNANNOUNCED_YEARS
 from store import (
@@ -46,6 +55,9 @@ FRONT = os.getenv("FRONTEND_URL", "http://localhost:5173").rstrip("/")
 BACK = os.getenv("BACKEND_URL", "http://localhost:8000").rstrip("/")
 SECURE = BACK.startswith("https:")
 DEFAULT_SESSION_KEY_PATH = Path(__file__).with_name(".radar-session-key")
+SESSION_TTL_SECONDS = max(300, int(os.getenv("SESSION_TTL_SECONDS", "43200")))
+OAUTH_TX_TTL_SECONDS = 600
+OAUTH_TX_MAX_ENTRIES = 512
 
 
 def resolve_session_secret(
@@ -56,7 +68,7 @@ def resolve_session_secret(
     """Return configured SESSION_SECRET or atomically persist a local HTTP key."""
     is_secure = SECURE if secure is None else secure
     secret = os.getenv("SESSION_SECRET") if configured_secret is None else configured_secret
-    if secret:
+    if secret and secret.strip():
         return secret
     if is_secure:
         raise RuntimeError("Configure SESSION_SECRET for production")
@@ -116,9 +128,17 @@ def _allowed_origins():
         for url in (FRONT, BACK):
             parsed = urlparse(url)
             if parsed.hostname == "localhost":
-                origins.add(f"{parsed.scheme}://127.0.0.1:{parsed.port}" if parsed.port else f"{parsed.scheme}://127.0.0.1")
+                origins.add(
+                    f"{parsed.scheme}://127.0.0.1:{parsed.port}"
+                    if parsed.port
+                    else f"{parsed.scheme}://127.0.0.1"
+                )
             elif parsed.hostname == "127.0.0.1":
-                origins.add(f"{parsed.scheme}://localhost:{parsed.port}" if parsed.port else f"{parsed.scheme}://localhost")
+                origins.add(
+                    f"{parsed.scheme}://localhost:{parsed.port}"
+                    if parsed.port
+                    else f"{parsed.scheme}://localhost"
+                )
     return sorted(origins)
 
 
@@ -127,22 +147,85 @@ CROSS_SITE = SECURE and (urlparse(FRONT).netloc != urlparse(BACK).netloc)
 
 router = APIRouter()
 
-# Tokens are kept only in server memory; the browser session stores an opaque reference.
+# Tokens and identity records are kept strictly in server memory; the HTTP-only cookie holds only an opaque sid.
 sessions: dict[str, dict] = {}
+# OAuth state/nonce/PKCE transactions live strictly server-side; the cookie carries only an opaque tx reference.
+oauth_transactions: dict[str, dict] = {}
 
 
-def identity(r: Request):
-    return sessions.get(r.session.get("sid"), {})
+def _prune_oauth_transactions(now: float | None = None):
+    ts = time.time() if now is None else now
+    expired = [
+        k for k, v in oauth_transactions.items() if (ts - v.get("created_at", 0)) > OAUTH_TX_TTL_SECONDS
+    ]
+    for k in expired:
+        oauth_transactions.pop(k, None)
+    while len(oauth_transactions) >= OAUTH_TX_MAX_ENTRIES:
+        oldest = next(iter(oauth_transactions), None)
+        if not oldest:
+            break
+        oauth_transactions.pop(oldest, None)
 
 
-def user(r: Request):
+def _create_oauth_tx(r: Request, cookie_key: str, payload: dict) -> str:
+    now = time.time()
+    prev_id = r.session.pop(cookie_key, None)
+    if isinstance(prev_id, str):
+        oauth_transactions.pop(prev_id, None)
+    _prune_oauth_transactions(now)
+    tx_id = secrets.token_urlsafe(32)
+    oauth_transactions[tx_id] = {**payload, "created_at": now}
+    r.session[cookie_key] = tx_id
+    return tx_id
+
+
+def _pop_oauth_tx(r: Request, cookie_key: str) -> dict | None:
+    tx_id = r.session.pop(cookie_key, None)
+    if not isinstance(tx_id, str) or not tx_id:
+        return None
+    return oauth_transactions.pop(tx_id, None)
+
+
+def _purge_sid_transactions(sid: str | None):
+    if not sid:
+        return
+    for k in [k for k, v in oauth_transactions.items() if v.get("sid") == sid]:
+        oauth_transactions.pop(k, None)
+
+
+def _active_session(r: Request) -> dict:
+    sid = r.session.get("sid")
+    if not sid:
+        return {}
+    sess = sessions.get(sid)
+    if not sess:
+        r.session.pop("sid", None)
+        r.session.pop("issued_at", None)
+        return {}
+    if time.time() >= sess.get("expires_at", 0):
+        sessions.pop(sid, None)
+        r.session.pop("sid", None)
+        r.session.pop("issued_at", None)
+        return {}
+    return sess
+
+
+def identity(r: Request) -> dict:
+    return _active_session(r)
+
+
+def user(r: Request) -> str:
+    sess = _active_session(r)
+    if sess.get("owner"):
+        return sess["owner"]
     if "guest" not in r.session:
         r.session["guest"] = secrets.token_hex(16)
-    return identity(r).get("login") or "guest:" + r.session["guest"]
+    return "guest:" + r.session["guest"]
 
 
-def token(r: Request):
-    return identity(r).get("token")
+def token(r: Request) -> str | None:
+    gh_info = _active_session(r).get("github") or {}
+    return gh_info.get("token")
 
 
 def check_origin(r: Request):
@@ -151,23 +234,48 @@ def check_origin(r: Request):
         raise HTTPException(403, "Origin not allowed")
 
 
+def _pkce_challenge(verifier: str) -> str:
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
+def _verify_google_id_token(raw_id_token: str, expected_nonce: str, client_id: str) -> dict:
+    claims = google_id_token.verify_oauth2_token(
+        raw_id_token,
+        google_requests.Request(),
+        client_id,
+    )
+    if claims.get("iss") not in ("https://accounts.google.com", "accounts.google.com"):
+        raise ValueError("Invalid Google ID token issuer")
+    if claims.get("aud") != client_id:
+        raise ValueError("Invalid Google ID token audience")
+    token_nonce = claims.get("nonce") or ""
+    if not token_nonce or not secrets.compare_digest(token_nonce, expected_nonce):
+        raise ValueError("Invalid Google ID token nonce")
+    sub = claims.get("sub")
+    if not sub or not isinstance(sub, str):
+        raise ValueError("Missing Google subject claim")
+    return claims
+
+
 @router.get("/api/health")
 def health():
+    required_base = ["FRONTEND_URL", "BACKEND_URL"] + (["SESSION_SECRET"] if SECURE else [])
     return {
         "status": "ok",
+        "google_oauth": bool(os.getenv("GOOGLE_CLIENT_ID") and os.getenv("GOOGLE_CLIENT_SECRET")),
+        "google_callback_url": BACK + "/api/auth/google/callback",
+        "google_origin": FRONT,
+        "google_required_env": ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"] + required_base,
         "github_oauth": bool(os.getenv("GITHUB_CLIENT_ID") and os.getenv("GITHUB_CLIENT_SECRET")),
         "oauth_callback_url": BACK + "/api/auth/callback",
-        "oauth_required_env": [
-            "GITHUB_CLIENT_ID",
-            "GITHUB_CLIENT_SECRET",
-            "FRONTEND_URL",
-            "BACKEND_URL",
-        ]
-        + (["SESSION_SECRET"] if SECURE else []),
+        "github_scope": "read:user",
+        "oauth_required_env": ["GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET"] + required_base,
         "github_token": bool(os.getenv("GITHUB_TOKEN")),
         "gemini": bool(os.getenv("GEMINI_API_KEY")),
         "supabase": using_supabase(),
         "redis": bool(os.getenv("REDIS_URL")),
+        "session_ttl_seconds": SESSION_TTL_SECONDS,
     }
 
 
@@ -191,17 +299,173 @@ def catalog():
 
 @router.get("/api/me")
 def me(r: Request):
-    u = identity(r)
-    return {"login": u.get("login"), "avatar": u.get("avatar"), "connected": bool(u)}
+    sess = _active_session(r)
+    gh_info = sess.get("github")
+    return {
+        "authenticated": bool(sess),
+        "provider": sess.get("provider"),
+        "sub": sess.get("sub"),
+        "name": sess.get("name"),
+        "email": sess.get("email"),
+        "email_verified": sess.get("email_verified"),
+        "picture": sess.get("picture"),
+        "expires_at": sess.get("expires_at"),
+        "github_connected": bool(gh_info),
+        "github": (
+            {
+                "login": gh_info.get("login"),
+                "avatar": gh_info.get("avatar"),
+                "name": gh_info.get("name"),
+                "html_url": gh_info.get("html_url"),
+                "public_repos": gh_info.get("public_repos", 0),
+            }
+            if gh_info
+            else None
+        ),
+        # Compatibility fields representing GitHub link status
+        "connected": bool(gh_info),
+        "login": gh_info.get("login") if gh_info else None,
+        "avatar": gh_info.get("avatar") if gh_info else None,
+    }
+
+
+@router.get("/api/auth/google")
+def google_login(r: Request):
+    cid = os.getenv("GOOGLE_CLIENT_ID")
+    if not cid or not os.getenv("GOOGLE_CLIENT_SECRET"):
+        raise HTTPException(503, "Configure GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in backend/.env first")
+    state = secrets.token_urlsafe(32)
+    nonce = secrets.token_urlsafe(32)
+    verifier = secrets.token_urlsafe(64)
+    challenge = _pkce_challenge(verifier)
+    _create_oauth_tx(
+        r,
+        "oauth_google_tx",
+        {
+            "provider": "google",
+            "state": state,
+            "nonce": nonce,
+            "code_verifier": verifier,
+        },
+    )
+    return RedirectResponse(
+        "https://accounts.google.com/o/oauth2/v2/auth?"
+        + urlencode(
+            {
+                "client_id": cid,
+                "redirect_uri": BACK + "/api/auth/google/callback",
+                "response_type": "code",
+                "scope": "openid email profile",
+                "state": state,
+                "nonce": nonce,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "prompt": "select_account",
+            }
+        )
+    )
+
+
+@router.get("/api/auth/google/callback")
+async def google_callback(
+    r: Request,
+    code: str | None = None,
+    state: str = "",
+    error: str | None = None,
+):
+    # Atomically consume server-side transaction before any error redirect or token exchange.
+    tx = _pop_oauth_tx(r, "oauth_google_tx")
+    if error:
+        return RedirectResponse(f"{FRONT}?auth_error={quote(error)}")
+    cid = os.getenv("GOOGLE_CLIENT_ID")
+    csec = os.getenv("GOOGLE_CLIENT_SECRET")
+    if not cid or not csec:
+        raise HTTPException(503, "Google OAuth is not configured")
+    if (
+        not isinstance(tx, dict)
+        or tx.get("provider") != "google"
+        or (time.time() - tx.get("created_at", 0)) > OAUTH_TX_TTL_SECONDS
+    ):
+        raise HTTPException(400, "Invalid or expired Google OAuth state")
+    expected_state = tx.get("state", "")
+    if not state or not expected_state or not secrets.compare_digest(state, expected_state):
+        raise HTTPException(400, "Invalid Google OAuth state")
+    if not code:
+        raise HTTPException(400, "Missing Google authorization code")
+
+    async with httpx.AsyncClient(timeout=20) as c:
+        resp = await c.post(
+            "https://oauth2.googleapis.com/token",
+            data={
+                "code": code,
+                "client_id": cid,
+                "client_secret": csec,
+                "redirect_uri": BACK + "/api/auth/google/callback",
+                "grant_type": "authorization_code",
+                "code_verifier": tx.get("code_verifier", ""),
+            },
+            headers={"Accept": "application/json"},
+        )
+    if resp.status_code >= 400:
+        raise HTTPException(401, "Google OAuth token exchange failed")
+    raw_id_token = resp.json().get("id_token")
+    if not raw_id_token:
+        raise HTTPException(401, "Google response did not include an ID token")
+
+    try:
+        claims = _verify_google_id_token(raw_id_token, tx.get("nonce", ""), cid)
+    except Exception as exc:
+        raise HTTPException(401, "Google ID token verification failed") from exc
+
+    # Rotate session ID on authentication; never merge guest data into Google identity.
+    old_sid = r.session.pop("sid", None)
+    if old_sid:
+        sessions.pop(old_sid, None)
+        _purge_sid_transactions(old_sid)
+    old_gh_tx = r.session.pop("oauth_github_tx", None)
+    if isinstance(old_gh_tx, str):
+        oauth_transactions.pop(old_gh_tx, None)
+
+    now = time.time()
+    new_sid = secrets.token_urlsafe(32)
+    sub = claims["sub"]
+    sessions[new_sid] = {
+        "provider": "google",
+        "sub": sub,
+        "owner": f"google:{sub}",
+        "email": claims.get("email"),
+        "email_verified": bool(claims.get("email_verified")),
+        "name": claims.get("name") or claims.get("email") or "Google User",
+        "picture": claims.get("picture"),
+        "created_at": now,
+        "expires_at": now + SESSION_TTL_SECONDS,
+        "github": None,
+    }
+    r.session["sid"] = new_sid
+    r.session["issued_at"] = now
+    return RedirectResponse(FRONT)
 
 
 @router.get("/api/auth/github")
 def login(r: Request):
+    sess = _active_session(r)
+    current_sid = r.session.get("sid")
+    if not sess or not current_sid:
+        raise HTTPException(401, "Sign in with Google before linking your GitHub account")
     cid = os.getenv("GITHUB_CLIENT_ID")
     if not cid or not os.getenv("GITHUB_CLIENT_SECRET"):
         raise HTTPException(503, "Configure GitHub OAuth client ID and secret in backend/.env first")
     state = secrets.token_urlsafe(32)
-    r.session["state"] = state
+    _create_oauth_tx(
+        r,
+        "oauth_github_tx",
+        {
+            "provider": "github",
+            "state": state,
+            "sid": current_sid,
+            "owner": sess.get("owner"),
+        },
+    )
     return RedirectResponse(
         "https://github.com/login/oauth/authorize?"
         + urlencode(
@@ -209,7 +473,7 @@ def login(r: Request):
                 "client_id": cid,
                 "redirect_uri": BACK + "/api/auth/callback",
                 "state": state,
-                "scope": "read:user public_repo",
+                "scope": "read:user",
             }
         )
     )
@@ -222,16 +486,28 @@ async def callback(
     state: str = "",
     error: str | None = None,
 ):
+    # Atomically consume transaction before exchange or redirect.
+    tx = _pop_oauth_tx(r, "oauth_github_tx")
     if error:
-        r.session.pop("state", None)
         return RedirectResponse(f"{FRONT}?auth_error={quote(error)}")
     if not os.getenv("GITHUB_CLIENT_ID") or not os.getenv("GITHUB_CLIENT_SECRET"):
         raise HTTPException(503, "GitHub OAuth is not configured")
-    expected_state = r.session.pop("state", "")
+    sess = _active_session(r)
+    current_sid = r.session.get("sid")
+    if not sess or not current_sid:
+        raise HTTPException(401, "Active Google session is required to link GitHub")
+    if not isinstance(tx, dict) or tx.get("provider") != "github":
+        raise HTTPException(400, "Invalid or already consumed GitHub OAuth state")
+    if tx.get("sid") != current_sid or tx.get("owner") != sess.get("owner"):
+        raise HTTPException(401, "GitHub OAuth transaction does not match active Google session")
+    if (time.time() - tx.get("created_at", 0)) > OAUTH_TX_TTL_SECONDS:
+        raise HTTPException(400, "Expired GitHub OAuth state")
+    expected_state = tx.get("state", "")
     if not state or not expected_state or not secrets.compare_digest(state, expected_state):
         raise HTTPException(400, "Invalid OAuth state")
     if not code:
         raise HTTPException(400, "Missing OAuth authorization code")
+
     async with httpx.AsyncClient(timeout=20) as c:
         resp = await c.post(
             "https://github.com/login/oauth/access_token",
@@ -243,20 +519,86 @@ async def callback(
             },
             headers={"Accept": "application/json"},
         )
-    access = resp.json().get("access_token")
+    token_data = resp.json()
+    granted_scopes = parse_oauth_scopes(token_data.get("scope"))
+    if has_disallowed_github_scope(granted_scopes):
+        raise HTTPException(
+            403,
+            "GitHub returned an unexpectedly broad repository scope (repo/public_repo). "
+            "Revoke prior app authorization in GitHub Settings -> Applications -> Authorized OAuth Apps and retry with read:user.",
+        )
+    access = token_data.get("access_token")
     if not access:
         raise HTTPException(400, "GitHub OAuth failed")
     u = await gh("/user", access, nocache=True)
-    sid = secrets.token_urlsafe(32)
-    sessions[sid] = {"token": access, "login": u["login"], "avatar": u["avatar_url"]}
-    r.session["sid"] = sid
+
+    # Re-verify after network awaits so concurrent logout, disconnect, or link rotation cannot resurrect stale session.
+    live_sess = sessions.get(current_sid)
+    if (
+        not live_sess
+        or time.time() >= live_sess.get("expires_at", 0)
+        or live_sess.get("owner") != tx.get("owner")
+    ):
+        raise HTTPException(
+            401,
+            "Google session ended, expired, or rotated while linking GitHub; sign in and retry.",
+        )
+
+    sessions.pop(current_sid, None)
+    _purge_sid_transactions(current_sid)
+    new_sid = secrets.token_urlsafe(32)
+    updated_sess = dict(live_sess)
+    updated_sess["expires_at"] = time.time() + SESSION_TTL_SECONDS
+    updated_sess["github"] = {
+        "token": access,
+        "login": u["login"],
+        "avatar": u.get("avatar_url"),
+        "name": u.get("name"),
+        "html_url": u.get("html_url"),
+        "public_repos": u.get("public_repos", 0),
+        "followers": u.get("followers", 0),
+    }
+    sessions[new_sid] = updated_sess
+    r.session["sid"] = new_sid
     return RedirectResponse(FRONT)
+
+
+@router.post("/api/auth/github/disconnect")
+def disconnect_github(r: Request):
+    check_origin(r)
+    sess = _active_session(r)
+    if not sess:
+        raise HTTPException(401, "Sign in with Google first")
+    old_sid = r.session.get("sid")
+    sessions.pop(old_sid, None)
+    _purge_sid_transactions(old_sid)
+    old_gh_tx = r.session.pop("oauth_github_tx", None)
+    if isinstance(old_gh_tx, str):
+        oauth_transactions.pop(old_gh_tx, None)
+    new_sid = secrets.token_urlsafe(32)
+    updated = dict(sess)
+    updated["github"] = None
+    sessions[new_sid] = updated
+    r.session["sid"] = new_sid
+    return {
+        "ok": True,
+        "github_connected": False,
+        "note": "Server session token cleared. To revoke GitHub OAuth app consent permanently, remove OpenSource Radar in GitHub Settings -> Applications -> Authorized OAuth Apps.",
+    }
 
 
 @router.post("/api/auth/logout")
 def logout(r: Request):
     check_origin(r)
-    sessions.pop(r.session.pop("sid", None), None)
+    old_sid = r.session.pop("sid", None)
+    sessions.pop(old_sid, None)
+    _purge_sid_transactions(old_sid)
+    for tx_key in ("oauth_google_tx", "oauth_github_tx"):
+        old_tx = r.session.pop(tx_key, None)
+        if isinstance(old_tx, str):
+            oauth_transactions.pop(old_tx, None)
+    r.session.pop("issued_at", None)
+    r.session.pop("guest", None)
     return {"ok": True}
 
 
@@ -349,18 +691,28 @@ async def plan(r: Request, p: PlanRequest):
     check_origin(r)
     if not p.policy_reviewed:
         raise HTTPException(400, "Review repository policy and duplicate risks before assisted planning")
-    issue = await analyze(p.repo, p.number, token(r))
+    repo_full = safe_repo(p.repo)
+    if p.number < 1:
+        raise HTTPException(400, "Invalid issue number")
+    clean_paths = [safe_file_path(path) for path in p.paths[:5]]
+    req_tok = token(r)
+    # Fail closed on non-public repositories before analyze, file reads, or Gemini planning.
+    await ensure_public_repo(repo_full, req_tok, gh_fn=gh)
+    issue = await analyze(repo_full, p.number, req_tok)
     if issue["state"] != "open" or issue["assigned"] or issue["duplicate_prs"]:
         raise HTTPException(
             409,
             "Existing assignment, closed issue or potential duplicate; choose another issue or coordinate manually",
         )
-    if not issue["guidelines"]:
-        raise HTTPException(409, "No CONTRIBUTING file found; review manually before using AI.")
+    has_contributing = issue.get("primary_contributing_found", bool(issue.get("guidelines")))
+    if not has_contributing:
+        raise HTTPException(
+            409,
+            "No dedicated CONTRIBUTING file found; review manually before using AI.",
+        )
     files = {}
-    for path in p.paths[:5]:
-        clean_path = safe_file_path(path)
-        obj = await gh(f"/repos/{safe_repo(p.repo)}/contents/{quote(clean_path, safe='/')}", token(r))
+    for clean_path in clean_paths:
+        obj = await gh(f"/repos/{repo_full}/contents/{quote(clean_path, safe='/')}", req_tok)
         if isinstance(obj, dict) and obj.get("type") == "file" and obj.get("size", 0) < 100000 and obj.get("content"):
             files[clean_path] = base64.b64decode(obj["content"]).decode("utf8", errors="replace")[:8000]
     from agent import prepare
@@ -431,16 +783,133 @@ def _summarize_pr_items(raw_items):
 
 @router.get("/api/contributions")
 async def contributions(r: Request):
-    u = identity(r)
-    if not u:
-        return {"connected": False, "items": []}
+    sess = _active_session(r)
+    gh_info = sess.get("github") if sess else None
+    if not sess or not gh_info:
+        return {"connected": False, "google_authenticated": bool(sess), "items": []}
     result = await gh(
         "/search/issues",
-        u["token"],
-        params={"q": f"is:pr author:{u['login']}", "sort": "updated", "per_page": 30},
+        gh_info["token"],
+        nocache=True,
+        params={"q": f"is:pr is:public author:{gh_info['login']}", "sort": "updated", "per_page": 30},
     )
     items, counts = _summarize_pr_items(result.get("items", []))
-    return {"connected": True, "login": u["login"], "counts": counts, "total": len(items), "items": items}
+    return {"connected": True, "login": gh_info["login"], "counts": counts, "total": len(items), "items": items}
+
+
+@router.get("/api/github/overview")
+async def github_overview(r: Request):
+    sess = _active_session(r)
+    if not sess:
+        raise HTTPException(401, "Sign in with Google to view your authenticated GitHub overview.")
+    gh_info = sess.get("github")
+    if not gh_info:
+        return {
+            "google_authenticated": True,
+            "github_connected": False,
+            "profile": None,
+            "repos": [],
+            "prs": [],
+            "counts": {"open": 0, "merged": 0, "closed": 0},
+            "opportunities": [],
+            "opportunities_note": "",
+        }
+
+    gh_token = gh_info["token"]
+    login = gh_info["login"]
+
+    async with httpx.AsyncClient(base_url="https://api.github.com", timeout=25) as client:
+        profile_raw = await gh("/user", gh_token, client=client, nocache=True)
+        verified_login = profile_raw.get("login") or login
+        repos_raw = await gh(
+            f"/users/{quote(verified_login, safe='')}/repos",
+            gh_token,
+            client=client,
+            nocache=True,
+            params={"type": "owner", "sort": "updated", "per_page": 12},
+        )
+        prs_raw = await gh(
+            "/search/issues",
+            gh_token,
+            client=client,
+            nocache=True,
+            params={"q": f"is:pr is:public author:{verified_login}", "sort": "updated", "per_page": 20},
+        )
+
+        public_repos = [
+            {
+                "full_name": repo_obj["full_name"],
+                "name": repo_obj["name"],
+                "html_url": repo_obj["html_url"],
+                "description": repo_obj.get("description") or "",
+                "language": repo_obj.get("language"),
+                "stars": repo_obj.get("stargazers_count", 0),
+                "open_issues": repo_obj.get("open_issues_count", 0),
+                "updated": repo_obj.get("updated_at"),
+                "fork": bool(repo_obj.get("fork")),
+            }
+            for repo_obj in (repos_raw if isinstance(repos_raw, list) else [])
+            if repo_obj.get("private") is False and repo_obj.get("visibility") == "public"
+        ]
+
+        # Derive top allowlisted languages from user's public repos for explainable opportunity suggestions
+        lang_counts: dict[str, int] = {}
+        for rp in public_repos:
+            lang = rp.get("language")
+            if lang in LANGS:
+                lang_counts[lang] = lang_counts.get(lang, 0) + 1
+        top_langs = [k for k, _ in sorted(lang_counts.items(), key=lambda kv: kv[1], reverse=True)[:2]]
+
+        opportunities = []
+        opp_note = ""
+        try:
+            q_parts = ["is:issue", "is:open", "no:assignee", "is:public", "archived:false", 'label:"good first issue"']
+            for lang in top_langs:
+                q_parts.append(f'language:"{lang}"')
+            opp_raw = await gh(
+                "/search/issues",
+                gh_token,
+                client=client,
+                nocache=True,
+                params={"q": " ".join(q_parts), "sort": "updated", "order": "desc", "per_page": 15},
+            )
+            for item in opp_raw.get("items", []):
+                if is_automated_dashboard(item):
+                    continue
+                opportunities.append(summarize(item, 2026))
+            opportunities.sort(key=lambda x: x["score"], reverse=True)
+            opp_note = (
+                f"Filtered for {', '.join(top_langs)} based on your public repositories. "
+                "Initial heuristics require deep issue analysis before coding."
+                if top_langs
+                else "Showing recent public good-first-issue candidates; run deep analysis before coding."
+            )
+        except HTTPException as exc:
+            if exc.status_code == 429:
+                opp_note = "Opportunity search hit GitHub Search rate limits; profile, repos, and PR history loaded."
+            else:
+                raise
+
+    pr_items, pr_counts = _summarize_pr_items(prs_raw.get("items", []))
+    return {
+        "google_authenticated": True,
+        "github_connected": True,
+        "profile": {
+            "login": verified_login,
+            "name": profile_raw.get("name") or verified_login,
+            "avatar": profile_raw.get("avatar_url"),
+            "html_url": profile_raw.get("html_url"),
+            "bio": profile_raw.get("bio") or "",
+            "public_repos": profile_raw.get("public_repos", len(public_repos)),
+            "followers": profile_raw.get("followers", 0),
+        },
+        "languages": top_langs,
+        "repos": public_repos,
+        "prs": pr_items,
+        "counts": pr_counts,
+        "opportunities": opportunities[:8],
+        "opportunities_note": opp_note,
+    }
 
 
 @router.get("/api/contributions/public")
@@ -479,18 +948,21 @@ async def reviews(r: Request, owner: str, repo: str, number: int):
     repo_full = safe_repo(owner + "/" + repo)
     if number < 1:
         raise HTTPException(400, "Invalid pull request number")
+    req_tok = token(r)
     async with httpx.AsyncClient(base_url="https://api.github.com", timeout=25) as client:
-        p = await gh(f"/repos/{repo_full}/pulls/{number}", token(r), client=client)
-        rev = await gh(f"/repos/{repo_full}/pulls/{number}/reviews", token(r), client=client)
+        # Guard repository visibility freshly before reading PRs, reviews, or comments.
+        await ensure_public_repo(repo_full, req_tok, client=client, gh_fn=gh)
+        p = await gh(f"/repos/{repo_full}/pulls/{number}", req_tok, client=client)
+        rev = await gh(f"/repos/{repo_full}/pulls/{number}/reviews", req_tok, client=client)
         inline_comments = await gh(
             f"/repos/{repo_full}/pulls/{number}/comments",
-            token(r),
+            req_tok,
             client=client,
             params={"per_page": 30},
         )
         issue_comments = await gh(
             f"/repos/{repo_full}/issues/{number}/comments",
-            token(r),
+            req_tok,
             client=client,
             params={"per_page": 30},
         )
@@ -634,7 +1106,7 @@ def create_app(
 ) -> FastAPI:
     """Create a FastAPI application wired with persistent local or configured session signing."""
     is_secure = SECURE if secure is None else secure
-    app_instance = FastAPI(title="OpenSource Radar", version="0.1.0")
+    app_instance = FastAPI(title="OpenSource Radar", version="0.2.0")
     app_instance.add_middleware(
         SessionMiddleware,
         secret_key=resolve_session_secret(
@@ -642,6 +1114,7 @@ def create_app(
             secure=is_secure,
             configured_secret=configured_secret,
         ),
+        max_age=SESSION_TTL_SECONDS,
         https_only=is_secure,
         same_site="none" if CROSS_SITE else "lax",
     )

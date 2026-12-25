@@ -18,7 +18,7 @@ import {
   Search,
   Sparkles,
 } from 'lucide-react'
-import { api, formatRelativeDate } from '../api'
+import { ELIGIBILITY_META, api, formatRelativeDate } from '../api'
 
 function ScoreBadge({ score }) {
   const cls =
@@ -29,7 +29,20 @@ function ScoreBadge({ score }) {
         : 'border-slate-700 bg-slate-800 text-slate-300'
   return (
     <span className={`inline-flex items-center rounded-md border px-2 py-0.5 text-xs font-semibold ${cls}`}>
-      Score {score}
+      Heuristic {score}
+    </span>
+  )
+}
+
+function EligibilityPill({ eligibility }) {
+  if (!eligibility) return null
+  const meta = ELIGIBILITY_META[eligibility.status] || ELIGIBILITY_META.needs_review
+  return (
+    <span
+      className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-semibold ${meta.cls}`}
+      title={eligibility.reasons?.map((r) => r.summary).join(' | ')}
+    >
+      {eligibility.label || meta.label}
     </span>
   )
 }
@@ -599,6 +612,7 @@ export default function DiscoverView({ catalog, savedIds, onToggleSave, onAnalyz
                         </span>
                         <div className="flex flex-wrap items-center gap-1.5">
                           <GsocScopeBadge gsoc={issue.gsoc} year={filters.year} />
+                          <EligibilityPill eligibility={issue.eligibility} />
                           <ScoreBadge score={issue.score} />
                         </div>
                       </div>
@@ -646,6 +660,19 @@ export default function DiscoverView({ catalog, savedIds, onToggleSave, onAnalyz
                           </span>
                         )}
                       </div>
+
+                      {issue.eligibility?.reasons?.length > 0 && (
+                        <div className="mt-2 rounded-lg border border-slate-800/90 bg-slate-950/60 px-2.5 py-1.5 text-[11px] text-slate-300 space-y-0.5">
+                          {issue.eligibility.reasons.slice(0, 2).map((reason, idx) => (
+                            <div key={idx} className="flex items-start gap-1.5">
+                              <span className="rounded bg-slate-800 px-1 py-0.5 font-mono text-[9px] uppercase text-slate-400 shrink-0">
+                                {reason.source}
+                              </span>
+                              <span>{reason.summary}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
 
                       {/* Explainable Score Reasons */}
                       {reasons.length > 0 && (

@@ -161,6 +161,8 @@ def test_analyze_handles_none_fields_and_search_429_fallback(monkeypatch):
             }
         if path == "/repos/django/django":
             return {
+                "private": False,
+                "visibility": "public",
                 "default_branch": "main",
                 "stargazers_count": 100,
                 "language": "Python",
@@ -194,7 +196,7 @@ def test_analyze_handles_none_fields_and_search_429_fallback(monkeypatch):
                     "html_url": "https://github.com/django/django/pull/89",
                 }
             ]
-        if "/contents/" in path and "CONTRIBUTING" in path:
+        if "/contents/" in path:
             raise HTTPException(404, "Not found")
         if path == "/repos/django/django/git/trees/main":
             raise HTTPException(429, "Tree rate limit")
@@ -210,7 +212,8 @@ def test_analyze_handles_none_fields_and_search_429_fallback(monkeypatch):
     assert data["checks"]["guidelines"] == "missing_not_found"
     assert data["checks"]["maintainer_approval"] == "unverified"
     assert any("rate limit" in w.lower() for w in data["warnings"])
-    assert any("guideline" in w.lower() for w in data["warnings"])
+    assert any("policy documentation" in w.lower() or "contributing" in w.lower() for w in data["warnings"])
+    assert data["eligibility"]["status"] == "blocked"
 
 
 def test_store_saved_and_plans_sqlite(tmp_path, monkeypatch):
@@ -262,6 +265,13 @@ def test_plan_safety_gates_and_checklist_fallback(monkeypatch):
         client.post("/api/plan", json={"repo": "django/django", "number": 1, "policy_reviewed": False}).status_code
         == 400
     )
+
+    async def fake_public_gh(path, token=None, **kwargs):
+        if path == "/repos/django/django":
+            return {"private": False, "visibility": "public", "default_branch": "main"}
+        raise AssertionError(f"Unexpected path: {path}")
+
+    monkeypatch.setattr(main, "gh", fake_public_gh)
 
     # Missing guidelines -> 409
     async def fake_no_guide(repo, number, tok=None):
@@ -351,6 +361,8 @@ def test_compare_url_requires_readiness_and_explicit_approval():
 
 def test_reviews_endpoint_includes_reviews_and_comments(monkeypatch):
     async def fake_gh(path, token=None, **kwargs):
+        if path == "/repos/wagtail/wagtail":
+            return {"private": False, "visibility": "public", "default_branch": "main"}
         if path == "/repos/wagtail/wagtail/pulls/10":
             return {
                 "title": "Improve docs",
@@ -407,13 +419,22 @@ def test_reviews_endpoint_includes_reviews_and_comments(monkeypatch):
 
 def test_oauth_callback_denial_and_unconfigured_login(monkeypatch):
     client = TestClient(app)
+    monkeypatch.delenv("GOOGLE_CLIENT_ID", raising=False)
+    monkeypatch.delenv("GOOGLE_CLIENT_SECRET", raising=False)
     monkeypatch.delenv("GITHUB_CLIENT_ID", raising=False)
     monkeypatch.delenv("GITHUB_CLIENT_SECRET", raising=False)
-    assert client.get("/api/auth/github").status_code == 503
+
+    assert client.get("/api/auth/google").status_code == 503
+    # GitHub linking requires an active Google session first
+    assert client.get("/api/auth/github").status_code == 401
 
     res = client.get("/api/auth/callback", params={"error": "access_denied"}, follow_redirects=False)
     assert res.status_code in (302, 307)
     assert "auth_error=access_denied" in res.headers["location"]
+
+    res_g = client.get("/api/auth/google/callback", params={"error": "access_denied"}, follow_redirects=False)
+    assert res_g.status_code in (302, 307)
+    assert "auth_error=access_denied" in res_g.headers["location"]
 
 
 def test_files_endpoint_filters_blobs(monkeypatch):
@@ -421,7 +442,7 @@ def test_files_endpoint_filters_blobs(monkeypatch):
 
     async def fake_gh(path, token=None, **kwargs):
         if path == "/repos/django/django":
-            return {"default_branch": "main"}
+            return {"private": False, "visibility": "public", "default_branch": "main"}
         if path == "/repos/django/django/git/trees/main":
             return {
                 "truncated": False,
@@ -725,6 +746,8 @@ def test_grounded_plan_and_unexecuted_draft_patch(monkeypatch):
         }
 
     async def fake_gh(path, token=None, **kwargs):
+        if path == "/repos/django/django":
+            return {"private": False, "visibility": "public", "default_branch": "main"}
         return {
             "type": "file",
             "size": 120,
@@ -996,3 +1019,988 @@ def test_guest_isolation_across_sessions(tmp_path, monkeypatch):
 def test_gitignore_excludes_local_session_key():
     gitignore = (BACKEND_DIR.parent / ".gitignore").read_text(encoding="utf-8").splitlines()
     assert ".radar-session-key" in [line.strip() for line in gitignore]
+
+
+def _make_mock_http_response(status_code: int, payload: dict):
+    class FakeResp:
+        def __init__(self):
+            self.status_code = status_code
+
+        def json(self):
+            return payload
+
+    return FakeResp()
+
+
+def test_google_oidc_login_callback_pkce_nonce_and_session_rotation(tmp_path, monkeypatch):
+    main.sessions.clear()
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "google-client-123")
+    monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "google-secret-xyz")
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_SERVICE_ROLE_KEY", raising=False)
+    monkeypatch.setattr(store, "DB", tmp_path / "oidc_radar.db")
+
+    app_oidc = create_app(session_key_path=tmp_path / ".radar-session-key", secure=False)
+    client = TestClient(app_oidc)
+
+    # Guest saves an item first — must NEVER be merged into Google account
+    assert (
+        client.post(
+            "/api/saved",
+            json={
+                "id": 3001,
+                "repo": "django/django",
+                "number": 3001,
+                "title": "Guest pre-login issue",
+                "url": "https://github.com/django/django/issues/3001",
+            },
+        ).status_code
+        == 200
+    )
+
+    auth_res = client.get("/api/auth/google", follow_redirects=False)
+    assert auth_res.status_code in (302, 307)
+    loc = auth_res.headers["location"]
+    assert loc.startswith("https://accounts.google.com/o/oauth2/v2/auth?")
+    from urllib.parse import parse_qs, urlparse
+
+    qs = parse_qs(urlparse(loc).query)
+    assert qs["code_challenge_method"] == ["S256"]
+    assert qs["scope"] == ["openid email profile"]
+    state = qs["state"][0]
+    nonce = qs["nonce"][0]
+
+    captured_token_post = {}
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, data=None, json=None, headers=None):
+            captured_token_post["url"] = url
+            captured_token_post["data"] = data
+            return _make_mock_http_response(200, {"id_token": "mock.jwt.token"})
+
+    monkeypatch.setattr(main.httpx, "AsyncClient", FakeAsyncClient)
+
+    def fake_verify(token_str, req_obj, aud):
+        assert token_str == "mock.jwt.token"
+        assert aud == "google-client-123"
+        return {
+            "iss": "https://accounts.google.com",
+            "aud": "google-client-123",
+            "sub": "google-sub-999",
+            "nonce": nonce,
+            "email": "pranav@example.com",
+            "email_verified": True,
+            "name": "Pranav",
+            "picture": "https://example.com/pic.png",
+        }
+
+    monkeypatch.setattr(main.google_id_token, "verify_oauth2_token", fake_verify)
+
+    cb_res = client.get(
+        "/api/auth/google/callback",
+        params={"code": "auth-code-1", "state": state},
+        follow_redirects=False,
+    )
+    assert cb_res.status_code in (302, 307)
+    assert "code_verifier" in captured_token_post["data"]
+    set_cookie_hdr = cb_res.headers.get("set-cookie", "").lower()
+    assert "httponly" in set_cookie_hdr
+
+    me_data = client.get("/api/me").json()
+    assert me_data["authenticated"] is True
+    assert me_data["sub"] == "google-sub-999"
+    assert me_data["github_connected"] is False
+    assert "token" not in str(me_data).lower()
+
+    # Identity is keyed by google:<sub> and did NOT inherit or merge guest's saved item #3001
+    assert client.get("/api/saved").json() == []
+
+    # State replay must fail (tx popped on first use)
+    replay = client.get(
+        "/api/auth/google/callback",
+        params={"code": "auth-code-1", "state": state},
+        follow_redirects=False,
+    )
+    assert replay.status_code == 400
+
+    # Logout destroys session cleanly
+    assert client.post("/api/auth/logout").status_code == 200
+    assert client.get("/api/me").json()["authenticated"] is False
+
+
+def test_google_oidc_rejects_bad_state_nonce_issuer_and_expired_session(tmp_path, monkeypatch):
+    main.sessions.clear()
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "google-client-123")
+    monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "google-secret-xyz")
+    app_oidc = create_app(session_key_path=tmp_path / ".radar-session-key", secure=False)
+    client = TestClient(app_oidc)
+
+    # Bad state without prior /api/auth/google
+    assert client.get("/api/auth/google/callback", params={"code": "x", "state": "bad"}).status_code == 400
+
+    # Start valid auth tx
+    loc = client.get("/api/auth/google", follow_redirects=False).headers["location"]
+    from urllib.parse import parse_qs, urlparse
+
+    qs = parse_qs(urlparse(loc).query)
+    state = qs["state"][0]
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, data=None, json=None, headers=None):
+            return _make_mock_http_response(200, {"id_token": "mock.jwt.token"})
+
+    monkeypatch.setattr(main.httpx, "AsyncClient", FakeAsyncClient)
+
+    # Wrong nonce -> 401
+    monkeypatch.setattr(
+        main.google_id_token,
+        "verify_oauth2_token",
+        lambda t, r, a: {
+            "iss": "https://accounts.google.com",
+            "aud": "google-client-123",
+            "sub": "sub1",
+            "nonce": "wrong-nonce",
+        },
+    )
+    assert client.get("/api/auth/google/callback", params={"code": "c", "state": state}).status_code == 401
+
+    # Wrong issuer -> 401
+    loc2 = client.get("/api/auth/google", follow_redirects=False).headers["location"]
+    state2 = parse_qs(urlparse(loc2).query)["state"][0]
+    nonce2 = parse_qs(urlparse(loc2).query)["nonce"][0]
+    monkeypatch.setattr(
+        main.google_id_token,
+        "verify_oauth2_token",
+        lambda t, r, a: {
+            "iss": "https://evil.example.com",
+            "aud": "google-client-123",
+            "sub": "sub1",
+            "nonce": nonce2,
+        },
+    )
+    assert client.get("/api/auth/google/callback", params={"code": "c", "state": state2}).status_code == 401
+
+    # Expired server session -> authenticated False and blocks protected routes
+    main.sessions["expired-sid"] = {
+        "provider": "google",
+        "sub": "sub-exp",
+        "owner": "google:sub-exp",
+        "expires_at": 100.0,
+        "github": {"token": "gh_tok", "login": "alice"},
+    }
+    client_exp = TestClient(app_oidc)
+    # Inject valid signed cookie pointing to expired-sid by logging in or checking _active_session via helper
+    loc3 = client_exp.get("/api/auth/google", follow_redirects=False).headers["location"]
+    qs3 = parse_qs(urlparse(loc3).query)
+    monkeypatch.setattr(
+        main.google_id_token,
+        "verify_oauth2_token",
+        lambda t, r, a: {
+            "iss": "https://accounts.google.com",
+            "aud": "google-client-123",
+            "sub": "sub-exp",
+            "nonce": qs3["nonce"][0],
+        },
+    )
+    client_exp.get("/api/auth/google/callback", params={"code": "c", "state": qs3["state"][0]}, follow_redirects=False)
+    assert client_exp.get("/api/me").json()["authenticated"] is True
+    # Force session expiration
+    for k in list(main.sessions):
+        main.sessions[k]["expires_at"] = 1.0
+    assert client_exp.get("/api/me").json()["authenticated"] is False
+    assert client_exp.get("/api/github/overview").status_code == 401
+
+
+def test_github_link_requires_google_minimal_scope_and_account_isolation(tmp_path, monkeypatch):
+    main.sessions.clear()
+    clear_cache()
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "g-cid")
+    monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "g-sec")
+    monkeypatch.setenv("GITHUB_CLIENT_ID", "gh-cid")
+    monkeypatch.setenv("GITHUB_CLIENT_SECRET", "gh-sec")
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_SERVICE_ROLE_KEY", raising=False)
+    monkeypatch.setattr(store, "DB", tmp_path / "iso_v3.db")
+
+    app_v3 = create_app(session_key_path=tmp_path / ".radar-session-key", secure=False)
+    client_a = TestClient(app_v3)
+    client_b = TestClient(app_v3)
+    guest = TestClient(app_v3)
+
+    # Guest cannot start GitHub link
+    assert guest.get("/api/auth/github", follow_redirects=False).status_code == 401
+    assert guest.get("/api/github/overview").status_code == 401
+
+    from urllib.parse import parse_qs, urlparse
+
+    # Helper to sign in Google user on a TestClient
+    def sign_in_google(cl, sub_id):
+        loc = cl.get("/api/auth/google", follow_redirects=False).headers["location"]
+        qs = parse_qs(urlparse(loc).query)
+
+        class FakeGoogleClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def post(self, url, data=None, json=None, headers=None):
+                return _make_mock_http_response(200, {"id_token": f"tok-{sub_id}"})
+
+        monkeypatch.setattr(main.httpx, "AsyncClient", FakeGoogleClient)
+        monkeypatch.setattr(
+            main.google_id_token,
+            "verify_oauth2_token",
+            lambda t, r, a: {
+                "iss": "https://accounts.google.com",
+                "aud": "g-cid",
+                "sub": sub_id,
+                "nonce": qs["nonce"][0],
+                "email": f"{sub_id}@example.com",
+                "name": sub_id,
+            },
+        )
+        cl.get("/api/auth/google/callback", params={"code": "c", "state": qs["state"][0]}, follow_redirects=False)
+
+    sign_in_google(client_a, "sub-alpha")
+    sign_in_google(client_b, "sub-beta")
+
+    # Save item as User A — User B and Guest must NOT see it
+    assert (
+        client_a.post(
+            "/api/saved",
+            json={
+                "id": 4001,
+                "repo": "django/django",
+                "number": 4001,
+                "title": "Alpha private workspace item",
+                "url": "https://github.com/django/django/issues/4001",
+            },
+        ).status_code
+        == 200
+    )
+    assert len(client_a.get("/api/saved").json()) == 1
+    assert client_b.get("/api/saved").json() == []
+    assert guest.get("/api/saved").json() == []
+    assert guest.patch("/api/saved/4001/stage", json={"stage": "ready"}).status_code == 404
+
+    # Link GitHub on User A — assert ONLY scope=read:user (never public_repo or repo!)
+    gh_loc = client_a.get("/api/auth/github", follow_redirects=False).headers["location"]
+    gh_qs = parse_qs(urlparse(gh_loc).query)
+    assert gh_qs["scope"] == ["read:user"]
+    assert "public_repo" not in gh_loc
+
+    class FakeGithubAuthClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, data=None, json=None, headers=None):
+            return _make_mock_http_response(200, {"access_token": "gho_alpha_secret"})
+
+    async def fake_gh(path, tok=None, **kwargs):
+        if path == "/user":
+            assert tok == "gho_alpha_secret"
+            return {
+                "login": "alpha-dev",
+                "avatar_url": "https://avatars.example.com/a.png",
+                "name": "Alpha Dev",
+                "html_url": "https://github.com/alpha-dev",
+                "public_repos": 4,
+                "followers": 10,
+            }
+        if path == "/users/alpha-dev/repos":
+            assert tok == "gho_alpha_secret"
+            return [
+                {
+                    "full_name": "alpha-dev/tool",
+                    "name": "tool",
+                    "html_url": "https://github.com/alpha-dev/tool",
+                    "description": "CLI tool",
+                    "language": "Python",
+                    "stargazers_count": 5,
+                    "open_issues_count": 1,
+                    "updated_at": "2026-12-20T00:00:00Z",
+                    "fork": False,
+                    "private": False,
+                    "visibility": "public",
+                }
+            ]
+        if path == "/search/issues":
+            q = kwargs.get("params", {}).get("q", "")
+            if "is:pr" in q:
+                return {"items": []}
+            return {
+                "items": [
+                    {
+                        "id": 700,
+                        "repository_url": "https://api.github.com/repos/django/django",
+                        "number": 700,
+                        "title": "Python helper bug",
+                        "html_url": "https://github.com/django/django/issues/700",
+                        "labels": [{"name": "good first issue"}],
+                        "assignees": [],
+                        "comments": 0,
+                        "updated_at": "2026-12-24T00:00:00Z",
+                        "body": "Repro steps.",
+                    }
+                ]
+            }
+        raise AssertionError(f"Unexpected path: {path}")
+
+    monkeypatch.setattr(main.httpx, "AsyncClient", FakeGithubAuthClient)
+    monkeypatch.setattr(main, "gh", fake_gh)
+
+    old_sid = [k for k, v in main.sessions.items() if v["sub"] == "sub-alpha"][0]
+    cb = client_a.get("/api/auth/callback", params={"code": "gh-c", "state": gh_qs["state"][0]}, follow_redirects=False)
+    assert cb.status_code in (302, 307)
+    # Session rotated on link
+    assert old_sid not in main.sessions
+
+    ov_a = client_a.get("/api/github/overview")
+    assert ov_a.status_code == 200
+    ov_data = ov_a.json()
+    assert ov_data["github_connected"] is True
+    assert ov_data["profile"]["login"] == "alpha-dev"
+    assert ov_data["repos"][0]["full_name"] == "alpha-dev/tool"
+    assert ov_data["opportunities"][0]["eligibility"]["status"] == "needs_review"
+    assert "gho_alpha_secret" not in str(ov_data)
+
+    # User B remains completely isolated (no GitHub link, cannot access User A's GitHub profile)
+    ov_b = client_b.get("/api/github/overview").json()
+    assert ov_b["github_connected"] is False
+    assert ov_b["profile"] is None
+
+    # Disconnect GitHub keeps Google session intact while clearing GitHub link
+    disc = client_a.post("/api/auth/github/disconnect")
+    assert disc.status_code == 200 and disc.json()["github_connected"] is False
+    me_after_disc = client_a.get("/api/me").json()
+    assert me_after_disc["authenticated"] is True
+    assert me_after_disc["github_connected"] is False
+
+
+def test_triage_eligibility_waiting_label_comments_and_agents_md(monkeypatch):
+    clear_cache()
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+    # 1. Discovery with waiting-for-maintainer label -> penalized AND needs_review (never eligible)
+    waiting_issue = {
+        "id": 3423,
+        "repository_url": "https://api.github.com/repos/apache/logging-log4j2",
+        "number": 3423,
+        "title": "Improve logger message",
+        "html_url": "https://github.com/apache/logging-log4j2/issues/3423",
+        "labels": [{"name": "good first issue"}, {"name": "waiting-for-maintainer"}],
+        "assignees": [],
+        "comments": 1,
+        "created_at": now_iso,
+        "updated_at": now_iso,
+        "body": "Detailed report",
+    }
+    summary = summarize(waiting_issue, 2026)
+    assert summary["score"] == 60  # 50 + 15 + 10 + 5 - 20 (NOT 80!)
+    assert "waiting_maintainer" in summary["risk_flags"]
+    assert summary["eligibility"]["status"] == "needs_review"
+
+    # Even a clean discovery issue stays needs_review until deep analysis verifies duplicates & policies
+    clean_issue = {
+        "id": 3424,
+        "repository_url": "https://api.github.com/repos/django/django",
+        "number": 3424,
+        "title": "Clean issue",
+        "html_url": "https://github.com/django/django/issues/3424",
+        "labels": [{"name": "good first issue"}],
+        "assignees": [],
+        "comments": 0,
+        "created_at": now_iso,
+        "updated_at": now_iso,
+        "body": "Repro steps",
+    }
+    assert summarize(clean_issue, 2026)["eligibility"]["status"] == "needs_review"
+
+    # 2. Deep analysis discovers AGENTS.md + README.md without CONTRIBUTING.md, plus claimed-in-comments signal
+    import base64
+
+    async def fake_gh(path, token=None, **kwargs):
+        if path == "/repos/org/repo/issues/5":
+            return {
+                "id": 5,
+                "number": 5,
+                "title": "Fix config parser",
+                "body": "See parser.py",
+                "html_url": "https://github.com/org/repo/issues/5",
+                "state": "open",
+                "user": {"login": "reporter"},
+                "created_at": now_iso,
+                "updated_at": now_iso,
+                "comments": 1,
+                "labels": [{"name": "bug"}],
+                "assignees": [],
+            }
+        if path == "/repos/org/repo":
+            return {
+                "private": False,
+                "visibility": "public",
+                "default_branch": "main",
+                "stargazers_count": 50,
+                "language": "Python",
+                "license": {"spdx_id": "MIT"},
+            }
+        if path == "/repos/org/repo/issues/5/comments":
+            return [
+                {
+                    "user": {"login": "eager-dev"},
+                    "body": "I'm working on this right now, opening a PR soon!",
+                    "html_url": "https://github.com/org/repo/issues/5#issuecomment-1",
+                }
+            ]
+        if path == "/repos/org/repo/issues/5/timeline":
+            return []
+        if path == "/search/issues":
+            return {"items": []}
+        if path == "/repos/org/repo/git/trees/main":
+            return {
+                "truncated": False,
+                "tree": [
+                    {"type": "blob", "path": "AGENTS.md"},
+                    {"type": "blob", "path": "README.md"},
+                    {"type": "blob", "path": "src/parser.py"},
+                ],
+            }
+        if path == "/repos/org/repo/contents/AGENTS.md":
+            txt = "Do not submit AI-generated pull requests without disclosure."
+            return {"html_url": "https://github.com/org/repo/blob/main/AGENTS.md", "content": base64.b64encode(txt.encode()).decode()}
+        if path == "/repos/org/repo/contents/README.md":
+            txt = "Welcome to Repo. See tests."
+            return {"html_url": "https://github.com/org/repo/blob/main/README.md", "content": base64.b64encode(txt.encode()).decode()}
+        raise AssertionError(f"Unexpected path (wasted request!): {path}")
+
+    monkeypatch.setattr(github_api, "gh", fake_gh)
+    ana = asyncio.run(github_api.analyze("org/repo", 5))
+    assert ana["primary_contributing_found"] is False
+    assert ana["ai_policy_warning"] is True
+    assert ana["guidelines"]["sources"][0]["path"] == "AGENTS.md"
+    assert len(ana["claimed_in_comments"]) == 1
+    assert ana["eligibility"]["status"] == "needs_review"
+    assert any(r["source"] == "comments" for r in ana["eligibility"]["reasons"])
+
+
+def test_private_internal_unknown_repo_blocked_before_content_and_gemini(tmp_path, monkeypatch):
+    """Fail closed on private/internal/unknown repos even when privileged tokens exist."""
+    clear_cache()
+    main.sessions.clear()
+    main.oauth_transactions.clear()
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_mock_privileged_server_token")
+    monkeypatch.setenv("GEMINI_API_KEY", "mock-gemini-key")
+
+    app_sec = create_app(session_key_path=tmp_path / ".radar-session-key", secure=False)
+    guest_client = TestClient(app_sec)
+
+    # Also test an authenticated Google user who linked a privileged GitHub token
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "g-cid")
+    monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "g-sec")
+    auth_client = TestClient(app_sec)
+    from urllib.parse import parse_qs, urlparse
+
+    g_loc = auth_client.get("/api/auth/google", follow_redirects=False).headers["location"]
+    g_qs = parse_qs(urlparse(g_loc).query)
+
+    class FakeGClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, data=None, json=None, headers=None):
+            return _make_mock_http_response(200, {"id_token": "tok"})
+
+    monkeypatch.setattr(main.httpx, "AsyncClient", FakeGClient)
+    monkeypatch.setattr(
+        main.google_id_token,
+        "verify_oauth2_token",
+        lambda t, r, a: {
+            "iss": "https://accounts.google.com",
+            "aud": "g-cid",
+            "sub": "other-user",
+            "nonce": g_qs["nonce"][0],
+            "name": "Other User",
+        },
+    )
+    auth_client.get(
+        "/api/auth/google/callback",
+        params={"code": "c", "state": g_qs["state"][0]},
+        follow_redirects=False,
+    )
+    sid_list = list(main.sessions.keys())
+    main.sessions[sid_list[0]]["github"] = {"token": "gho_mock_other_token", "login": "other"}
+
+    def forbid_gemini(*args, **kwargs):
+        raise AssertionError("Gemini must NEVER be invoked for private/internal/unknown repos")
+
+    monkeypatch.setattr(agent.genai, "Client", forbid_gemini)
+
+    scenarios = [
+        {"private": True, "visibility": "private", "default_branch": "secret-main", "description": "TOP_SECRET_META"},
+        {"private": False, "visibility": "internal", "default_branch": "corp-main", "description": "INTERNAL_META"},
+        {"private": False, "default_branch": "mystery-main", "description": "UNKNOWN_VIS_META"},
+        {"description": "MISSING_FLAGS_META"},
+    ]
+
+    for repo_meta in scenarios:
+        calls = []
+
+        async def guarded_gh(path, tok=None, **kwargs):
+            calls.append((path, kwargs.get("nocache", False)))
+            if path == "/repos/acme/mock-private":
+                return dict(repo_meta)
+            raise AssertionError(f"Content/secondary GitHub endpoint MUST NOT be reached: {path}")
+
+        monkeypatch.setattr(github_api, "gh", guarded_gh)
+        monkeypatch.setattr(main, "gh", guarded_gh)
+
+        for cl in (guest_client, auth_client):
+            calls.clear()
+            r1 = cl.get("/api/analyze/acme/mock-private/12")
+            r2 = cl.get("/api/files/acme/mock-private", params={"branch": "secret-main"})
+            r3 = cl.get("/api/reviews/acme/mock-private/12")
+            r4 = cl.post(
+                "/api/plan",
+                json={
+                    "repo": "acme/mock-private",
+                    "number": 12,
+                    "paths": ["secrets.py"],
+                    "policy_reviewed": True,
+                },
+            )
+            for res in (r1, r2, r3, r4):
+                assert res.status_code == 403
+                body_txt = res.text
+                assert "TOP_SECRET_META" not in body_txt
+                assert "INTERNAL_META" not in body_txt
+                assert "secret-main" not in body_txt
+                assert "MISSING_FLAGS_META" not in body_txt
+
+            # Every call hit ONLY fresh non-cached /repos/{repo} visibility check and nothing else
+            assert calls == [("/repos/acme/mock-private", True)] * 4
+            assert len(github_api._CACHE) == 0
+
+
+def test_rejects_broad_github_oauth_scope_and_filters_private_overview_repos(tmp_path, monkeypatch):
+    main.sessions.clear()
+    main.oauth_transactions.clear()
+    clear_cache()
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "g-cid")
+    monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "g-sec")
+    monkeypatch.setenv("GITHUB_CLIENT_ID", "gh-cid")
+    monkeypatch.setenv("GITHUB_CLIENT_SECRET", "gh-sec")
+
+    app_scope = create_app(session_key_path=tmp_path / ".radar-session-key", secure=False)
+    client = TestClient(app_scope)
+    from urllib.parse import parse_qs, urlparse
+
+    g_loc = client.get("/api/auth/google", follow_redirects=False).headers["location"]
+    g_qs = parse_qs(urlparse(g_loc).query)
+
+    class FakeHttp:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, data=None, json=None, headers=None):
+            if "googleapis.com" in url:
+                return _make_mock_http_response(200, {"id_token": "tok"})
+            return _make_mock_http_response(200, {"access_token": "gho_overbroad", "scope": "read:user,repo"})
+
+    monkeypatch.setattr(main.httpx, "AsyncClient", FakeHttp)
+    monkeypatch.setattr(
+        main.google_id_token,
+        "verify_oauth2_token",
+        lambda t, r, a: {
+            "iss": "https://accounts.google.com",
+            "aud": "g-cid",
+            "sub": "sub-scope-check",
+            "nonce": g_qs["nonce"][0],
+            "name": "Scope Tester",
+        },
+    )
+    client.get("/api/auth/google/callback", params={"code": "gc", "state": g_qs["state"][0]}, follow_redirects=False)
+
+    # 1. Reject broad grant reported in token exchange response ("scope": "read:user,repo")
+    gh_loc = client.get("/api/auth/github", follow_redirects=False).headers["location"]
+    gh_state = parse_qs(urlparse(gh_loc).query)["state"][0]
+    cb = client.get("/api/auth/callback", params={"code": "ghc", "state": gh_state}, follow_redirects=False)
+    assert cb.status_code == 403
+    assert client.get("/api/me").json()["github_connected"] is False
+
+    # 2. Reject broad X-OAuth-Scopes header on /user inside github_api.gh
+    class FakeHeaderClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def request(self, method, path, headers=None, **kwargs):
+            class Resp:
+                status_code = 200
+                text = "{}"
+                headers = {"X-OAuth-Scopes": "read:user, public_repo"}
+
+                def json(self):
+                    return {"login": "alice"}
+
+            return Resp()
+
+    monkeypatch.setattr(github_api.httpx, "AsyncClient", FakeHeaderClient)
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(github_api.gh("/user", token="gho_broad_header", nocache=True))
+    assert exc_info.value.status_code == 403
+
+    # 3. Link clean read:user grant, then confirm /api/github/overview filters out non-public repos
+    class FakeGithubClean:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, data=None, json=None, headers=None):
+            return _make_mock_http_response(200, {"access_token": "gho_readonly", "scope": "read:user"})
+
+    async def fake_overview_gh(path, tok=None, **kwargs):
+        if path == "/user":
+            return {"login": "clean-dev", "avatar_url": "", "name": "Clean", "html_url": "", "public_repos": 1}
+        if path == "/users/clean-dev/repos":
+            return [
+                {"full_name": "clean-dev/pub", "name": "pub", "html_url": "https://github.com/clean-dev/pub", "private": False, "visibility": "public"},
+                {"full_name": "clean-dev/priv", "name": "priv", "html_url": "https://github.com/clean-dev/priv", "private": True, "visibility": "private"},
+                {"full_name": "clean-dev/intl", "name": "intl", "html_url": "https://github.com/clean-dev/intl", "private": False, "visibility": "internal"},
+            ]
+        if path == "/search/issues":
+            return {"items": []}
+        raise AssertionError(f"Unexpected path: {path}")
+
+    monkeypatch.setattr(main.httpx, "AsyncClient", FakeGithubClean)
+    monkeypatch.setattr(main, "gh", fake_overview_gh)
+    gh_loc2 = client.get("/api/auth/github", follow_redirects=False).headers["location"]
+    gh_state2 = parse_qs(urlparse(gh_loc2).query)["state"][0]
+    assert client.get("/api/auth/callback", params={"code": "ghc2", "state": gh_state2}, follow_redirects=False).status_code in (302, 307)
+    ov = client.get("/api/github/overview")
+    assert ov.status_code == 200
+    assert [r["full_name"] for r in ov.json()["repos"]] == ["clean-dev/pub"]
+
+
+def test_oauth_transactions_server_side_replay_expired_cross_session_and_disconnect_while_linking(
+    tmp_path, monkeypatch
+):
+    import base64
+    from urllib.parse import parse_qs, urlparse
+
+    main.sessions.clear()
+    main.oauth_transactions.clear()
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "g-cid")
+    monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "g-sec")
+    monkeypatch.setenv("GITHUB_CLIENT_ID", "gh-cid")
+    monkeypatch.setenv("GITHUB_CLIENT_SECRET", "gh-sec")
+
+    app_tx = create_app(session_key_path=tmp_path / ".radar-session-key", secure=False)
+
+    def decode_session_cookie(cookie_val: str) -> dict:
+        payload_b64 = cookie_val.split(".")[0]
+        padded = payload_b64 + "=" * (-len(payload_b64) % 4)
+        return json.loads(base64.urlsafe_b64decode(padded))
+
+    # 1. Cookie stores ONLY opaque tx reference; never nonce, state, or PKCE code_verifier
+    c_google = TestClient(app_tx)
+    loc_g = c_google.get("/api/auth/google", follow_redirects=False).headers["location"]
+    qs_g = parse_qs(urlparse(loc_g).query)
+    pre_g_cookie = c_google.cookies.get("session")
+    assert pre_g_cookie
+    cookie_dict = decode_session_cookie(pre_g_cookie)
+    assert "oauth_google_tx" in cookie_dict
+    for sensitive in ("nonce", "code_verifier", "state", "access_token", "id_token"):
+        assert sensitive not in cookie_dict
+        assert sensitive not in pre_g_cookie
+
+    google_token_calls = 0
+
+    class FakeGoogleHttp:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, data=None, json=None, headers=None):
+            nonlocal google_token_calls
+            google_token_calls += 1
+            return _make_mock_http_response(200, {"id_token": "tok-1"})
+
+    monkeypatch.setattr(main.httpx, "AsyncClient", FakeGoogleHttp)
+    monkeypatch.setattr(
+        main.google_id_token,
+        "verify_oauth2_token",
+        lambda t, r, a: {
+            "iss": "https://accounts.google.com",
+            "aud": "g-cid",
+            "sub": "sub-tx-user",
+            "nonce": qs_g["nonce"][0],
+            "name": "TX User",
+        },
+    )
+
+    ok_g = c_google.get(
+        "/api/auth/google/callback",
+        params={"code": "g-code-1", "state": qs_g["state"][0]},
+        follow_redirects=False,
+    )
+    assert ok_g.status_code in (302, 307)
+    assert google_token_calls == 1
+
+    # Replay with copied pre-callback cookie must fail WITHOUT contacting token endpoint
+    replay_client = TestClient(app_tx)
+    replay_client.cookies.set("session", pre_g_cookie)
+    rep_g = replay_client.get(
+        "/api/auth/google/callback",
+        params={"code": "g-code-1", "state": qs_g["state"][0]},
+        follow_redirects=False,
+    )
+    assert rep_g.status_code == 400
+    assert google_token_calls == 1
+
+    # 2. Expired Google OAuth state fails cleanly before exchange
+    c_exp = TestClient(app_tx)
+    loc_exp = c_exp.get("/api/auth/google", follow_redirects=False).headers["location"]
+    st_exp = parse_qs(urlparse(loc_exp).query)["state"][0]
+    for tx_v in main.oauth_transactions.values():
+        tx_v["created_at"] = 1.0
+    assert (
+        c_exp.get(
+            "/api/auth/google/callback",
+            params={"code": "g-code-exp", "state": st_exp},
+            follow_redirects=False,
+        ).status_code
+        == 400
+    )
+    assert google_token_calls == 1
+
+    # Helper to sign in a fresh Google client
+    def login_google(sub_id: str) -> TestClient:
+        cl = TestClient(app_tx)
+        l_url = cl.get("/api/auth/google", follow_redirects=False).headers["location"]
+        l_qs = parse_qs(urlparse(l_url).query)
+        monkeypatch.setattr(main.httpx, "AsyncClient", FakeGoogleHttp)
+        monkeypatch.setattr(
+            main.google_id_token,
+            "verify_oauth2_token",
+            lambda t, r, a: {
+                "iss": "https://accounts.google.com",
+                "aud": "g-cid",
+                "sub": sub_id,
+                "nonce": l_qs["nonce"][0],
+                "name": sub_id,
+            },
+        )
+        assert (
+            cl.get(
+                "/api/auth/google/callback",
+                params={"code": f"code-{sub_id}", "state": l_qs["state"][0]},
+                follow_redirects=False,
+            ).status_code
+            in (302, 307)
+        )
+        return cl
+
+    c_alpha = login_google("sub-alpha-tx")
+    c_beta = login_google("sub-beta-tx")
+
+    # 3. GitHub tx cookie stores ONLY opaque reference; cross-session, expired state, and copied pre-callback replay fail
+    gh_loc = c_alpha.get("/api/auth/github", follow_redirects=False).headers["location"]
+    gh_state = parse_qs(urlparse(gh_loc).query)["state"][0]
+    pre_gh_cookie = c_alpha.cookies.get("session")
+    gh_cookie_dict = decode_session_cookie(pre_gh_cookie)
+    assert "oauth_github_tx" in gh_cookie_dict
+    assert "state" not in gh_cookie_dict
+
+    # Cross-session: Beta tries to consume Alpha's state -> 400 (no tx in Beta's cookie)
+    assert (
+        c_beta.get(
+            "/api/auth/callback",
+            params={"code": "gh-c", "state": gh_state},
+            follow_redirects=False,
+        ).status_code
+        == 400
+    )
+
+    # Expired GitHub OAuth state -> 400 before exchange
+    c_gh_exp = login_google("sub-gh-exp")
+    gh_exp_loc = c_gh_exp.get("/api/auth/github", follow_redirects=False).headers["location"]
+    gh_exp_state = parse_qs(urlparse(gh_exp_loc).query)["state"][0]
+    for k, v in main.oauth_transactions.items():
+        if v.get("owner") == "google:sub-gh-exp":
+            v["created_at"] = 1.0
+    assert (
+        c_gh_exp.get(
+            "/api/auth/callback",
+            params={"code": "gh-exp", "state": gh_exp_state},
+            follow_redirects=False,
+        ).status_code
+        == 400
+    )
+
+    # Complete GitHub link cleanly on Alpha
+    class FakeGithubOk:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, data=None, json=None, headers=None):
+            return _make_mock_http_response(200, {"access_token": "gho_ok", "scope": "read:user"})
+
+    async def fake_gh_user(path, tok=None, **kwargs):
+        assert path == "/user"
+        return {"login": "alpha-gh", "avatar_url": "", "name": "Alpha", "html_url": "", "public_repos": 1}
+
+    monkeypatch.setattr(main.httpx, "AsyncClient", FakeGithubOk)
+    monkeypatch.setattr(main, "gh", fake_gh_user)
+    assert (
+        c_alpha.get(
+            "/api/auth/callback",
+            params={"code": "gh-c", "state": gh_state},
+            follow_redirects=False,
+        ).status_code
+        in (302, 307)
+    )
+    # Copied pre-callback GitHub cookie replay fails (both tx consumed AND old sid rotated out)
+    c_replay_gh = TestClient(app_tx)
+    c_replay_gh.cookies.set("session", pre_gh_cookie)
+    rep_gh = c_replay_gh.get(
+        "/api/auth/callback",
+        params={"code": "gh-c", "state": gh_state},
+        follow_redirects=False,
+    )
+    assert rep_gh.status_code in (400, 401)
+
+    # 4. Logout while linking (during network await) MUST NOT resurrect old session
+    c_logout_race = login_google("sub-logout-race")
+    race_loc = c_logout_race.get("/api/auth/github", follow_redirects=False).headers["location"]
+    race_state = parse_qs(urlparse(race_loc).query)["state"][0]
+    race_cookie = c_logout_race.cookies.get("session")
+
+    class FakeHttpLogoutDuringAwait:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, data=None, json=None, headers=None):
+            # Simulate concurrent POST /api/auth/logout while awaiting GitHub token exchange
+            c_other = TestClient(app_tx)
+            c_other.cookies.set("session", race_cookie)
+            assert c_other.post("/api/auth/logout").status_code == 200
+            return _make_mock_http_response(200, {"access_token": "gho_should_not_resurrect", "scope": "read:user"})
+
+    monkeypatch.setattr(main.httpx, "AsyncClient", FakeHttpLogoutDuringAwait)
+    race_res = c_logout_race.get(
+        "/api/auth/callback",
+        params={"code": "gh-race", "state": race_state},
+        follow_redirects=False,
+    )
+    assert race_res.status_code == 401
+    assert c_logout_race.get("/api/me").json()["authenticated"] is False
+    assert not any(v.get("sub") == "sub-logout-race" for v in main.sessions.values())
+
+    # 5. Disconnect while linking (during network await) MUST NOT overwrite disconnect or resurrect stale SID
+    c_disc_race = login_google("sub-disc-race")
+    disc_loc = c_disc_race.get("/api/auth/github", follow_redirects=False).headers["location"]
+    disc_state = parse_qs(urlparse(disc_loc).query)["state"][0]
+    disc_cookie = c_disc_race.cookies.get("session")
+    c_disc_other = TestClient(app_tx)
+    c_disc_other.cookies.set("session", disc_cookie)
+
+    class FakeHttpDisconnectDuringAwait:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, data=None, json=None, headers=None):
+            # Simulate user clicking Disconnect GitHub (rotates sid & clears github) mid-exchange
+            assert c_disc_other.post("/api/auth/github/disconnect").status_code == 200
+            return _make_mock_http_response(200, {"access_token": "gho_stale_link", "scope": "read:user"})
+
+    monkeypatch.setattr(main.httpx, "AsyncClient", FakeHttpDisconnectDuringAwait)
+    disc_cb = c_disc_race.get(
+        "/api/auth/callback",
+        params={"code": "gh-disc-race", "state": disc_state},
+        follow_redirects=False,
+    )
+    assert disc_cb.status_code == 401
+    # The active rotated session stays signed into Google WITHOUT the stale GitHub link
+    me_disc = c_disc_other.get("/api/me").json()
+    assert me_disc["authenticated"] is True
+    assert me_disc["github_connected"] is False
+
+    # 6. Bounded oauth_transactions store does not exceed OAUTH_TX_MAX_ENTRIES
+    main.oauth_transactions.clear()
+    for i in range(main.OAUTH_TX_MAX_ENTRIES + 25):
+        TestClient(app_tx).get("/api/auth/google", follow_redirects=False)
+    assert len(main.oauth_transactions) <= main.OAUTH_TX_MAX_ENTRIES

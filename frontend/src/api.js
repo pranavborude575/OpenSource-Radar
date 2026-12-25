@@ -8,6 +8,21 @@ export const PIPELINE_STAGES = [
   { id: 'ready', label: 'Ready' },
 ]
 
+export const ELIGIBILITY_META = {
+  blocked: {
+    label: 'Blocked',
+    cls: 'border-rose-500/40 bg-rose-500/15 text-rose-200',
+  },
+  needs_review: {
+    label: 'Needs Review',
+    cls: 'border-amber-500/40 bg-amber-500/15 text-amber-200',
+  },
+  potentially_eligible: {
+    label: 'Potentially Eligible',
+    cls: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200',
+  },
+}
+
 export function apiUrl(path) {
   return `${API_BASE}${path}`
 }
@@ -46,6 +61,8 @@ export const api = {
   catalog: (options) => request('/api/catalog', options),
   me: (options) => request('/api/me', options),
   logout: () => request('/api/auth/logout', { method: 'POST' }),
+  disconnectGithub: () => request('/api/auth/github/disconnect', { method: 'POST' }),
+  githubOverview: (options) => request('/api/github/overview', options),
   discover: (params, options = {}) => {
     const qs = new URLSearchParams()
     Object.entries(params).forEach(([k, v]) => {
@@ -80,6 +97,10 @@ export const api = {
   publicContributions: (username, options = {}) =>
     request(`/api/contributions/public?username=${encodeURIComponent(username)}`, options),
   reviews: (repo, number, options = {}) => request(`/api/reviews/${repo}/${number}`, options),
+}
+
+export function getGoogleLoginUrl() {
+  return apiUrl('/api/auth/google')
 }
 
 export function getGithubLoginUrl() {

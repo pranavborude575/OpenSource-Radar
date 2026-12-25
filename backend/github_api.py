@@ -81,6 +81,64 @@ AUTOMATED_DASHBOARD_BODY_RE = re.compile(
 
 AUTOMATED_BOT_LABELS = {"renovate", "dependabot", "automated"}
 
+WAITING_LABELS_RE = re.compile(
+    r"(?:waiting[-_ ]for[-_ ]maintainer|waiting[-_ ]for[-_ ]triage|needs[-_ ]triage|"
+    r"needs[-_ ]approval|approval[-_ ]needed|waiting[-_ ]for[-_ ]approval|"
+    r"needs[-_ ]discussion|needs[-_ ]design|design[-_ ]needed|waiting[-_ ]for[-_ ]feedback|"
+    r"status[:/ ]?waiting|status[:/ ]?triage|\brfc\b)",
+    re.I,
+)
+
+BLOCKED_LABELS_RE = re.compile(
+    r"(?:blocked|on[-_ ]hold|do[-_ ]not[-_ ]merge|claimed|in[-_ ]progress|"
+    r"work[-_ ]in[-_ ]progress|\bwip\b|status[:/ ]?blocked)",
+    re.I,
+)
+
+DESIGN_LABEL_RE = re.compile(r"(?:needs[-_ ]discussion|needs[-_ ]design|design[-_ ]needed|\brfc\b)", re.I)
+
+CLAIM_COMMENT_RE = re.compile(
+    r"\b(?:i(?:'m| am| will|'ll)\s+(?:working on|take|pick up|handle|fix)|"
+    r"working on (?:this|a fix|a pr)|taking this|can i (?:work on|take) this|"
+    r"opened a pr|submitted a pr)\b",
+    re.I,
+)
+
+DESIGN_COMMENT_RE = re.compile(
+    r"\b(?:needs? (?:design|discussion|clarification|consensus|rfc)|"
+    r"waiting for (?:maintainer|approval|feedback|review)|"
+    r"still (?:deciding|discussing)|hold off|not ready for (?:a )?pr)\b",
+    re.I,
+)
+
+AI_POLICY_RE = re.compile(
+    r"AI[- ]generated|artificial intelligence|AI tools?|no AI|LLM|Copilot|ChatGPT|Claude|generative AI",
+    re.I,
+)
+
+_CONTRIBUTING_CANDIDATES = [
+    "CONTRIBUTING.md",
+    ".github/CONTRIBUTING.md",
+    "docs/CONTRIBUTING.md",
+    "CONTRIBUTING.rst",
+    "CONTRIBUTING.adoc",
+    "CONTRIBUTING.txt",
+]
+
+_AI_POLICY_CANDIDATES = [
+    "AGENTS.md",
+    ".github/AGENTS.md",
+    ".github/copilot-instructions.md",
+    "CLAUDE.md",
+    "AI_POLICY.md",
+]
+
+_SUPPLEMENTAL_DOC_CANDIDATES = [
+    ".github/PULL_REQUEST_TEMPLATE.md",
+    "README.md",
+    "README.rst",
+]
+
 _STOPWORDS = {
     "the", "and", "for", "with", "from", "that", "this", "have", "has", "not",
     "are", "was", "were", "will", "can", "into", "when", "where", "what", "which",
@@ -104,13 +162,31 @@ _CACHE_TTL_SECONDS = 60.0
 _CACHE_MAX_ENTRIES = 128
 
 
+_BROAD_GITHUB_SCOPES = frozenset(
+    {"repo", "public_repo", "delete_repo", "repo:status", "repo_deployment", "security_events"}
+)
+
+
+def parse_oauth_scopes(raw_scope: str | None) -> set[str]:
+    if not raw_scope or not isinstance(raw_scope, str):
+        return set()
+    return {part.strip().lower() for part in re.split(r"[\s,]+", raw_scope) if part.strip()}
+
+
+def has_disallowed_github_scope(scopes: set[str]) -> bool:
+    for sc in scopes:
+        if sc in _BROAD_GITHUB_SCOPES or sc.startswith(("repo:", "write:", "admin:")):
+            return True
+    return False
+
+
 def clear_cache():
     _CACHE.clear()
 
 
-def _cache_key(method: str, path: str, token: str | None, params: dict | None):
-    raw_tok = token or os.getenv("GITHUB_TOKEN") or ""
-    tok_tag = hashlib.sha256(raw_tok.encode("utf-8")).hexdigest()[:16] if raw_tok else "anon"
+def _cache_key(method: str, path: str, params: dict | None):
+    raw_tok = os.getenv("GITHUB_TOKEN") or ""
+    tok_tag = hashlib.sha256(raw_tok.encode("utf-8")).hexdigest()[:32] if raw_tok else "anon"
     param_items = tuple(sorted((str(k), str(v)) for k, v in (params or {}).items()))
     return (method, path, tok_tag, param_items)
 
@@ -125,8 +201,16 @@ async def gh(path, token=None, method="GET", client=None, nocache=False, **kwarg
         headers["Authorization"] = "Bearer " + resolved_token
 
     params = kwargs.get("params")
-    key = _cache_key(method, path, token, params) if method == "GET" and not nocache else None
-    if key and not os.getenv("RADAR_DISABLE_CACHE"):
+    # Never share or store per-user OAuth token responses in the process-wide cache.
+    allow_cache = (
+        method == "GET"
+        and not nocache
+        and not token
+        and not path.startswith("/user")
+        and not os.getenv("RADAR_DISABLE_CACHE")
+    )
+    key = _cache_key(method, path, params) if allow_cache else None
+    if key:
         entry = _CACHE.get(key)
         if entry and (time.monotonic() - entry[0]) < _CACHE_TTL_SECONDS:
             return entry[1]
@@ -139,6 +223,14 @@ async def gh(path, token=None, method="GET", client=None, nocache=False, **kwarg
                 502,
                 "Unable to reach GitHub API right now. Check network connectivity and retry.",
             ) from exc
+        if token and path == "/user":
+            hdr_scopes = parse_oauth_scopes(response.headers.get("X-OAuth-Scopes"))
+            if has_disallowed_github_scope(hdr_scopes):
+                raise HTTPException(
+                    403,
+                    "GitHub granted unexpectedly broad repository scope (repo/public_repo). "
+                    "Revoke older broad authorization in GitHub Settings -> Applications -> Authorized OAuth Apps and retry with read:user.",
+                )
         if response.status_code >= 400:
             is_rate = response.status_code == 429 or (
                 response.status_code == 403
@@ -149,13 +241,13 @@ async def gh(path, token=None, method="GET", client=None, nocache=False, **kwarg
             )
             status = 429 if response.status_code in (403, 429) else response.status_code
             detail = (
-                "GitHub API rate limit reached. Connect GitHub OAuth or configure GITHUB_TOKEN in backend/.env for higher limits."
+                "GitHub API rate limit reached. Connect GitHub (after Google sign-in) or configure GITHUB_TOKEN in backend/.env for higher limits."
                 if is_rate
                 else f"GitHub request failed: {response.status_code}. Check rate limits, visibility or permissions."
             )
             raise HTTPException(status, detail)
         data = response.json()
-        if key and not os.getenv("RADAR_DISABLE_CACHE"):
+        if key:
             if len(_CACHE) >= _CACHE_MAX_ENTRIES:
                 _CACHE.clear()
             _CACHE[key] = (time.monotonic(), data)
@@ -165,6 +257,31 @@ async def gh(path, token=None, method="GET", client=None, nocache=False, **kwarg
         return await _send(client)
     async with httpx.AsyncClient(base_url="https://api.github.com", timeout=25) as own_client:
         return await _send(own_client)
+
+
+def verify_public_repo_metadata(repository: object) -> dict:
+    """Fail closed unless repository metadata explicitly proves public visibility."""
+    if not isinstance(repository, dict):
+        raise HTTPException(403, "Only verified public repositories are accessible through OpenSource Radar.")
+    if repository.get("private") is not False or repository.get("visibility") != "public":
+        raise HTTPException(
+            403,
+            "Private, internal, or unverified-visibility repositories are not accessible through OpenSource Radar.",
+        )
+    return repository
+
+
+async def ensure_public_repo(
+    repo: str,
+    token: str | None = None,
+    client: httpx.AsyncClient | None = None,
+    gh_fn=None,
+) -> dict:
+    """Verify repository is public via a fresh, non-cached GitHub metadata lookup."""
+    clean_repo = safe_repo(repo)
+    caller = gh_fn or gh
+    repository = await caller(f"/repos/{clean_repo}", token, client=client, nocache=True)
+    return verify_public_repo_metadata(repository)
 
 
 def safe_repo(repo):
@@ -244,13 +361,201 @@ def is_automated_dashboard(issue):
     return False
 
 
+def _scan_comments_for_signals(comments: list[dict]):
+    claimed = []
+    unresolved_design = []
+    for c in comments:
+        author = (c.get("user") or {}).get("login") or "ghost"
+        body = c.get("body") or ""
+        url = c.get("html_url") or ""
+        if not body.strip():
+            continue
+        m_claim = CLAIM_COMMENT_RE.search(body)
+        if m_claim and len(claimed) < 3:
+            claimed.append(
+                {
+                    "author": author,
+                    "excerpt": body.strip()[:220],
+                    "match": m_claim.group(0),
+                    "url": url,
+                }
+            )
+        m_design = DESIGN_COMMENT_RE.search(body)
+        if m_design and len(unresolved_design) < 3:
+            unresolved_design.append(
+                {
+                    "author": author,
+                    "excerpt": body.strip()[:220],
+                    "match": m_design.group(0),
+                    "url": url,
+                }
+            )
+    return claimed, unresolved_design
+
+
+def compute_eligibility(
+    *,
+    basis: str,
+    state: str,
+    assigned: bool,
+    automated: bool,
+    risk_flags: list[str],
+    duplicate_prs: list | None = None,
+    search_limited: bool = False,
+    primary_contributing_found: bool | None = None,
+    has_any_guidelines: bool | None = None,
+    ai_policy_warning: bool = False,
+    has_license: bool | None = None,
+    claimed_in_comments: list | None = None,
+    unresolved_design_signals: list | None = None,
+):
+    reasons = []
+    flag_set = set(risk_flags)
+
+    if state != "open":
+        reasons.append({"kind": "blocker", "source": "issue", "summary": f"Issue state is '{state}', not open."})
+    if automated:
+        reasons.append({"kind": "blocker", "source": "issue", "summary": "Automated maintenance or bot dashboard detected."})
+    if assigned:
+        reasons.append({"kind": "blocker", "source": "issue", "summary": "Issue is already assigned to a contributor."})
+    if "blocked_label" in flag_set:
+        reasons.append({"kind": "blocker", "source": "label", "summary": "Blocked, claimed, or WIP label detected."})
+    if "discouraging_label" in flag_set:
+        reasons.append({"kind": "blocker", "source": "label", "summary": "Discouraging label (wontfix/invalid/duplicate) present."})
+    if duplicate_prs:
+        reasons.append({
+            "kind": "blocker",
+            "source": "pr_search",
+            "summary": f"{len(duplicate_prs)} open pull request(s) already reference or link this issue.",
+        })
+
+    if reasons:
+        return {
+            "status": "blocked",
+            "label": "Blocked",
+            "basis": basis,
+            "reasons": reasons,
+        }
+
+    if "waiting_maintainer" in flag_set:
+        reasons.append({
+            "kind": "review",
+            "source": "label",
+            "summary": "Waiting for maintainer triage or approval; do not implement until maintainers confirm.",
+        })
+    if "unresolved_design" in flag_set or unresolved_design_signals:
+        reasons.append({
+            "kind": "review",
+            "source": "comments" if unresolved_design_signals else "label",
+            "summary": "Unresolved design discussion or RFC signal detected.",
+        })
+    if claimed_in_comments:
+        reasons.append({
+            "kind": "review",
+            "source": "comments",
+            "summary": f"Comment thread suggests a contributor may be working on this ({claimed_in_comments[0]['author']}).",
+        })
+    if "high_discussion" in flag_set:
+        reasons.append({
+            "kind": "review",
+            "source": "comments",
+            "summary": "High comment count; review thread for scope changes or blockers.",
+        })
+    if "stale" in flag_set:
+        reasons.append({
+            "kind": "review",
+            "source": "issue",
+            "summary": "Issue has been inactive >180 days; confirm with maintainers that it is still relevant.",
+        })
+    if "empty_body" in flag_set:
+        reasons.append({
+            "kind": "review",
+            "source": "issue",
+            "summary": "Empty issue description; verify reproduction details manually.",
+        })
+
+    if basis == "discovery_heuristic_only":
+        reasons.append({
+            "kind": "missing",
+            "source": "discovery",
+            "summary": "Initial heuristic only — duplicate PRs, comments, guidelines, license, and maintainer approval have not been checked yet.",
+        })
+        return {
+            "status": "needs_review",
+            "label": "Needs Review (Heuristic Only)",
+            "basis": basis,
+            "reasons": reasons,
+        }
+
+    # Deep analysis checks
+    if search_limited:
+        reasons.append({
+            "kind": "missing",
+            "source": "pr_search",
+            "summary": "GitHub Search API rate limit reached; duplicate PR scan used timeline + latest 50 open PRs only.",
+        })
+    if not has_any_guidelines:
+        reasons.append({
+            "kind": "missing",
+            "source": "guidelines",
+            "summary": "No CONTRIBUTING, AGENTS.md, or README policy documentation discovered.",
+        })
+    elif not primary_contributing_found:
+        reasons.append({
+            "kind": "review",
+            "source": "guidelines",
+            "summary": "No dedicated CONTRIBUTING file found; review discovered README/AGENTS policy manually.",
+        })
+    if ai_policy_warning:
+        reasons.append({
+            "kind": "review",
+            "source": "guidelines",
+            "summary": "Repository documentation mentions AI/LLM tools; verify exact maintainer policy before assisted work.",
+        })
+    if not has_license:
+        reasons.append({
+            "kind": "missing",
+            "source": "repo",
+            "summary": "Repository license metadata was not detected.",
+        })
+
+    if reasons:
+        return {
+            "status": "needs_review",
+            "label": "Needs Review",
+            "basis": basis,
+            "reasons": reasons,
+        }
+
+    return {
+        "status": "potentially_eligible",
+        "label": "Potentially Eligible (Approval Unverified)",
+        "basis": basis,
+        "reasons": [
+            {
+                "kind": "verified",
+                "source": "deep_analysis",
+                "summary": "Open, unassigned, no linked/open PRs found, CONTRIBUTING and license verified present.",
+            },
+            {
+                "kind": "missing",
+                "source": "issue",
+                "summary": "Maintainer approval is still unverified; ask before investing major work if uncertain.",
+            },
+        ],
+    }
+
+
 def score_breakdown(
     issue,
     duplicate_prs: list | None = None,
     has_guidelines: bool | None = None,
     has_license: bool | None = None,
+    claimed_in_comments: list | None = None,
+    unresolved_design_signals: list | None = None,
 ):
-    names = {s.lower() for s in labels(issue)}
+    raw_labels = labels(issue)
+    names = {s.lower() for s in raw_labels}
     reasons = [{"label": "Base open issue", "delta": 50, "kind": "neutral", "evidence": "Open issue baseline"}]
     risk_flags = []
     points = 50
@@ -317,6 +622,34 @@ def score_breakdown(
                 "delta": 0,
                 "kind": "positive",
                 "evidence": "No GitHub assignee listed",
+            }
+        )
+
+    waiting_matches = [lbl for lbl in raw_labels if WAITING_LABELS_RE.search(lbl)]
+    if waiting_matches:
+        points -= 20
+        risk_flags.append("waiting_maintainer")
+        if any(DESIGN_LABEL_RE.search(lbl) for lbl in waiting_matches):
+            risk_flags.append("unresolved_design")
+        reasons.append(
+            {
+                "label": "Waiting / approval gate",
+                "delta": -20,
+                "kind": "risk",
+                "evidence": f"Label '{waiting_matches[0]}' indicates maintainer triage/approval needed",
+            }
+        )
+
+    blocked_matches = [lbl for lbl in raw_labels if BLOCKED_LABELS_RE.search(lbl)]
+    if blocked_matches:
+        points -= 25
+        risk_flags.append("blocked_label")
+        reasons.append(
+            {
+                "label": "Blocked / claimed label",
+                "delta": -25,
+                "kind": "risk",
+                "evidence": f"Label '{blocked_matches[0]}' indicates blocked or in-progress work",
             }
         )
 
@@ -415,6 +748,32 @@ def score_breakdown(
                 "evidence": f"{len(duplicate_prs)} open PR(s) reference this issue",
             }
         )
+
+    if claimed_in_comments:
+        points -= 20
+        risk_flags.append("claimed_in_comments")
+        reasons.append(
+            {
+                "label": "Claimed in comments",
+                "delta": -20,
+                "kind": "risk",
+                "evidence": f"Comment by @{claimed_in_comments[0]['author']} matched '{claimed_in_comments[0]['match']}'",
+            }
+        )
+
+    if unresolved_design_signals:
+        points -= 15
+        if "unresolved_design" not in risk_flags:
+            risk_flags.append("unresolved_design")
+        reasons.append(
+            {
+                "label": "Unresolved design in comments",
+                "delta": -15,
+                "kind": "risk",
+                "evidence": f"Comment by @{unresolved_design_signals[0]['author']} matched '{unresolved_design_signals[0]['match']}'",
+            }
+        )
+
     if has_guidelines is False:
         risk_flags.append("no_guidelines")
     if has_license is False:
@@ -445,6 +804,15 @@ def summarize(issue, year):
     repo = issue["repository_url"].split("/repos/")[-1]
     gsoc = membership(repo.split("/")[0], year, repo=repo)
     breakdown = score_breakdown(issue)
+    assigned = bool(issue.get("assignees"))
+    automated = is_automated_dashboard(issue)
+    eligibility = compute_eligibility(
+        basis="discovery_heuristic_only",
+        state=issue.get("state", "open"),
+        assigned=assigned,
+        automated=automated,
+        risk_flags=breakdown["risk_flags"],
+    )
     return {
         "id": issue["id"],
         "repo": repo,
@@ -458,8 +826,9 @@ def summarize(issue, year):
         "is_stale": breakdown["is_stale"],
         "is_risky": breakdown["is_risky"],
         "activity": breakdown["activity"],
+        "eligibility": eligibility,
         "checks": {
-            "assignment": "risk_assigned" if issue.get("assignees") else "verified_clear",
+            "assignment": "risk_assigned" if assigned else "verified_clear",
             "duplicate_prs": "not_checked",
             "guidelines": "not_checked",
             "license": "not_checked",
@@ -470,7 +839,7 @@ def summarize(issue, year):
             ),
             "maintainer_approval": "unverified",
         },
-        "assigned": bool(issue.get("assignees")),
+        "assigned": assigned,
         "comments": issue.get("comments", 0),
         "created": issue.get("created_at"),
         "updated": issue["updated_at"],
@@ -497,7 +866,6 @@ def _extract_issue_signals(title: str, body: str):
     tokens = set()
     for chunk in [text, *backticks]:
         for raw_tok in re.findall(r"[A-Za-z][A-Za-z0-9_]{2,40}", chunk):
-            # Split camelCase and snake_case into meaningful lower tokens
             parts = re.sub(r"([a-z])([A-Z])", r"\1 \2", raw_tok).replace("_", " ").split()
             for part in parts + [raw_tok]:
                 low = part.lower()
@@ -570,7 +938,6 @@ def suggest_files_from_tree(repo: str, default_branch: str, title: str, body: st
     )[:6]
     top_stems = {c["stem"] for c in source_docs[:4] if len(c["stem"]) >= 3 and c["stem"] not in {"index", "main", "init", "__init__"}}
 
-    # Also locate paired test files for the top suggested source files even if test names weren't in issue text
     by_path = {c["path"]: c for c in candidates}
     if top_stems:
         for path in tree_paths[:2500]:
@@ -625,6 +992,92 @@ def suggest_files_from_tree(repo: str, default_branch: str, title: str, body: st
         }
         for c in combined[:limit]
     ]
+
+
+async def _discover_policy_docs(repo: str, token: str | None, client: httpx.AsyncClient, blob_paths: list[str] | None):
+    """Discover CONTRIBUTING, AGENTS/AI policy, PR template, and README docs within bounded lookups."""
+    to_fetch: list[tuple[str, str]] = []
+
+    if blob_paths:
+        by_lower = {p.lower(): p for p in blob_paths}
+        for cand in _CONTRIBUTING_CANDIDATES:
+            actual = by_lower.get(cand.lower())
+            if actual:
+                to_fetch.append((actual, "contributing"))
+                break
+        for cand in _AI_POLICY_CANDIDATES:
+            actual = by_lower.get(cand.lower())
+            if actual:
+                to_fetch.append((actual, "ai_policy"))
+                break
+        for cand in _SUPPLEMENTAL_DOC_CANDIDATES:
+            actual = by_lower.get(cand.lower())
+            if actual and len(to_fetch) < 3:
+                to_fetch.append((actual, "supplemental"))
+    else:
+        # Tree unavailable (e.g. rate limit): bounded probe of canonical docs
+        for cand in _CONTRIBUTING_CANDIDATES[:4]:
+            to_fetch.append((cand, "contributing"))
+        to_fetch.append(("AGENTS.md", "ai_policy"))
+        to_fetch.append(("README.md", "supplemental"))
+
+    docs = []
+    primary_found = False
+    ai_found = False
+
+    for path, kind in to_fetch:
+        if kind == "contributing" and primary_found:
+            continue
+        if kind == "ai_policy" and ai_found:
+            continue
+        if len(docs) >= 3:
+            break
+        try:
+            f = await gh(f"/repos/{repo}/contents/{quote(path, safe='/')}", token, client=client)
+            if isinstance(f, dict) and f.get("content"):
+                text = base64.b64decode(f["content"]).decode("utf-8", errors="replace")[:8000]
+                mentions_ai = bool(AI_POLICY_RE.search(text))
+                docs.append(
+                    {
+                        "path": path,
+                        "url": f["html_url"],
+                        "kind": kind,
+                        "mentions_ai": mentions_ai,
+                        "text": text,
+                    }
+                )
+                if kind == "contributing":
+                    primary_found = True
+                elif kind == "ai_policy":
+                    ai_found = True
+        except HTTPException as exc:
+            if exc.status_code not in (404, 429):
+                raise
+
+    if not docs:
+        return None, False, False
+
+    primary = next((d for d in docs if d["kind"] == "contributing"), docs[0])
+    combined_text = "\n\n---\n\n".join(f"[{d['path']} ({d['kind']})]\n{d['text']}" for d in docs)[:12000]
+    ai_policy_warning = any(d["mentions_ai"] for d in docs)
+
+    guide = {
+        "path": primary["path"],
+        "url": primary["url"],
+        "kind": primary["kind"],
+        "primary_contributing_found": primary_found,
+        "text": combined_text,
+        "sources": [
+            {
+                "path": d["path"],
+                "url": d["url"],
+                "kind": d["kind"],
+                "mentions_ai": d["mentions_ai"],
+            }
+            for d in docs
+        ],
+    }
+    return guide, primary_found, ai_policy_warning
 
 
 async def discover(
@@ -726,8 +1179,8 @@ async def discover(
         "filtered_stale_or_risky": filtered_stale_or_risky,
         "sort_by": sort_by,
         "note": (
-            "Scores reflect observable signals (labels, description length, assignment, activity) and exclude automated dashboards. "
-            "Duplicate PRs, guidelines, maintainer approval, and project-level GSoC eligibility require deep analysis."
+            "Initial scores are heuristics only and never imply maintainer approval or GSoC project eligibility. "
+            "Run deep analysis to verify duplicate PRs, comments, guidelines, and license."
         ),
         "query": " ".join(parts),
     }
@@ -739,10 +1192,11 @@ async def analyze(repo, number, token=None):
         raise HTTPException(400, "Invalid issue number")
 
     async with httpx.AsyncClient(base_url="https://api.github.com", timeout=25) as client:
+        # Guard repository visibility freshly before reading any issue, PR, tree, or content.
+        repository = await ensure_public_repo(repo, token, client=client)
         i = await gh(f"/repos/{repo}/issues/{number}", token, client=client)
         if "pull_request" in i:
             raise HTTPException(400, "Expected an issue, not a pull request")
-        repository = await gh(f"/repos/{repo}", token, client=client)
         comments = await gh(
             f"/repos/{repo}/issues/{number}/comments",
             token,
@@ -824,23 +1278,9 @@ async def analyze(repo, number, token=None):
                             }
                         )
 
-        guide = None
-        for path in ["CONTRIBUTING.md", ".github/CONTRIBUTING.md", "docs/CONTRIBUTING.md", "CONTRIBUTING.rst"]:
-            try:
-                f = await gh(f"/repos/{repo}/contents/{path}", token, client=client)
-                if isinstance(f, dict) and f.get("content"):
-                    guide = {
-                        "path": path,
-                        "url": f["html_url"],
-                        "text": base64.b64decode(f["content"]).decode("utf-8", errors="replace")[:12000],
-                    }
-                    break
-            except HTTPException as e:
-                if e.status_code != 404:
-                    raise
-
-        # Bounded file & test suggestion from cached recursive git tree (1 GET request, graceful fallback)
+        # Bounded git tree lookup used for both file/test suggestions and zero-404 guideline/policy discovery
         suggested_files = []
+        blob_paths = None
         tree_status = "verified"
         default_branch = repository["default_branch"]
         try:
@@ -863,23 +1303,40 @@ async def analyze(repo, number, token=None):
         except HTTPException as exc:
             tree_status = "rate_limited" if exc.status_code == 429 else "unavailable"
 
-    ai_policy_warning = bool(
-        guide
-        and re.search(
-            r"AI[- ]generated|artificial intelligence|AI tools?|no AI|LLM|Copilot|ChatGPT",
-            guide["text"],
-            re.I,
+        guide, primary_contributing_found, ai_policy_warning = await _discover_policy_docs(
+            repo, token, client, blob_paths
         )
-    )
+
+    comments_list = comments if isinstance(comments, list) else []
+    claimed_in_comments, unresolved_design_signals = _scan_comments_for_signals(comments_list)
 
     automated = is_automated_dashboard(i)
+    assigned = bool(i.get("assignees"))
     gsoc_match = gsoc_info(repo.split("/")[0], repo=repo)
     has_license = bool(repository.get("license"))
     breakdown = score_breakdown(
         i,
         duplicate_prs=linked,
-        has_guidelines=bool(guide),
+        has_guidelines=primary_contributing_found,
         has_license=has_license,
+        claimed_in_comments=claimed_in_comments,
+        unresolved_design_signals=unresolved_design_signals,
+    )
+
+    eligibility = compute_eligibility(
+        basis="deep_analysis",
+        state=i["state"],
+        assigned=assigned,
+        automated=automated,
+        risk_flags=breakdown["risk_flags"],
+        duplicate_prs=linked,
+        search_limited=search_limited,
+        primary_contributing_found=primary_contributing_found,
+        has_any_guidelines=bool(guide),
+        ai_policy_warning=ai_policy_warning,
+        has_license=has_license,
+        claimed_in_comments=claimed_in_comments,
+        unresolved_design_signals=unresolved_design_signals,
     )
 
     warnings = []
@@ -887,8 +1344,20 @@ async def analyze(repo, number, token=None):
         warnings.append("Issue is no longer open.")
     if automated:
         warnings.append("Automated or maintenance dashboard issue detected; verify whether human contributions are accepted.")
-    if i.get("assignees"):
+    if assigned:
         warnings.append("Assigned: contact maintainers before working.")
+    if "waiting_maintainer" in breakdown["risk_flags"]:
+        warnings.append("Issue carries a waiting-for-maintainer / approval-needed / triage label; wait for maintainer confirmation.")
+    if "blocked_label" in breakdown["risk_flags"]:
+        warnings.append("Issue carries a blocked / claimed / WIP label.")
+    if claimed_in_comments:
+        warnings.append(
+            f"Comment by @{claimed_in_comments[0]['author']} suggests work may already be underway; verify before coding."
+        )
+    if unresolved_design_signals:
+        warnings.append(
+            f"Comment by @{unresolved_design_signals[0]['author']} indicates unresolved design/approval; clarify before implementing."
+        )
     if linked:
         warnings.append("Potential duplicate: review linked or matching open pull requests.")
     if search_limited:
@@ -896,9 +1365,13 @@ async def analyze(repo, number, token=None):
             "GitHub Search API rate limit reached during duplicate PR scan; checked timeline references and latest 50 open PRs instead."
         )
     if not guide:
-        warnings.append("Contribution guideline file not found; check README and repository policies manually.")
+        warnings.append("No CONTRIBUTING, AGENTS.md, or README policy documentation found; check repository policies manually.")
+    elif not primary_contributing_found:
+        warnings.append(
+            f"No dedicated CONTRIBUTING file found; showing discovered {guide['path']} documentation instead."
+        )
     if ai_policy_warning:
-        warnings.append("Guidelines mention AI; review the exact policy before assisted work.")
+        warnings.append("Repository documentation mentions AI/LLM tools; review the exact policy before assisted work.")
     if not has_license:
         warnings.append("Repository license not detected; verify contribution permissions.")
     if gsoc_match and not gsoc_match.get("is_listed_project"):
@@ -927,9 +1400,11 @@ async def analyze(repo, number, token=None):
         "license": license_obj.get("spdx_id") or license_obj.get("name"),
         "gsoc": gsoc_match,
         "labels": labels(i),
-        "assigned": bool(i.get("assignees")),
+        "assigned": assigned,
         "automated_dashboard": automated,
         "duplicate_prs": linked,
+        "claimed_in_comments": claimed_in_comments,
+        "unresolved_design_signals": unresolved_design_signals,
         "suggested_files": suggested_files,
         "tree_status": tree_status,
         "comments": [
@@ -938,23 +1413,29 @@ async def analyze(repo, number, token=None):
                 "body": (c.get("body") or "")[:1500],
                 "url": c["html_url"],
             }
-            for c in (comments if isinstance(comments, list) else [])
+            for c in comments_list
         ],
         "guidelines": guide,
+        "primary_contributing_found": primary_contributing_found,
         "ai_policy_warning": ai_policy_warning,
         "warnings": warnings,
         "score": breakdown["score"],
         "score_reasons": breakdown["reasons"],
         "risk_flags": breakdown["risk_flags"],
         "activity": breakdown["activity"],
+        "eligibility": eligibility,
         "checks": {
-            "assignment": "risk_assigned" if i.get("assignees") else "verified_clear",
+            "assignment": "risk_assigned" if assigned else "verified_clear",
             "duplicate_prs": (
                 "risk_found"
                 if linked
                 else ("partial_search_limited" if search_limited else "verified_clear")
             ),
-            "guidelines": "verified_found" if guide else "missing_not_found",
+            "guidelines": (
+                "verified_found"
+                if primary_contributing_found
+                else ("partial_supplemental" if guide else "missing_not_found")
+            ),
             "ai_policy": (
                 "warning_mentions_ai"
                 if ai_policy_warning
@@ -974,13 +1455,12 @@ async def analyze(repo, number, token=None):
 
 async def repo_files(repo, branch=None, query="", token=None):
     repo = safe_repo(repo)
+    requested_branch = safe_branch(branch) if branch else None
     async with httpx.AsyncClient(base_url="https://api.github.com", timeout=25) as client:
-        if not branch:
-            repository = await gh(f"/repos/{repo}", token, client=client)
-            branch = repository["default_branch"]
-        branch = safe_branch(branch)
+        repository = await ensure_public_repo(repo, token, client=client)
+        target_branch = safe_branch(requested_branch or repository["default_branch"])
         tree = await gh(
-            f"/repos/{repo}/git/trees/{quote(branch, safe='')}",
+            f"/repos/{repo}/git/trees/{quote(target_branch, safe='')}",
             token,
             client=client,
             params={"recursive": "1"},
@@ -995,7 +1475,7 @@ async def repo_files(repo, branch=None, query="", token=None):
     ]
     return {
         "repo": repo,
-        "branch": branch,
+        "branch": target_branch,
         "truncated": bool(tree.get("truncated")),
         "files": files[:200],
         "total_matched": len(files),

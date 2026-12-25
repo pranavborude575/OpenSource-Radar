@@ -90,8 +90,14 @@ WAITING_LABELS_RE = re.compile(
 )
 
 BLOCKED_LABELS_RE = re.compile(
-    r"(?:blocked|on[-_ ]hold|do[-_ ]not[-_ ]merge|claimed|in[-_ ]progress|"
-    r"work[-_ ]in[-_ ]progress|\bwip\b|status[:/ ]?blocked)",
+    r"(?:\bblocked\b|\bstatus(?:blocked|claimed)\b|\bon[-_ ]hold\b|"
+    r"\bdo[-_ ]not[-_ ]merge\b|\bclaimed\b|\bin[-_ ]progress\b|"
+    r"\bwork[-_ ]in[-_ ]progress\b|\bwip\b)",
+    re.I,
+)
+
+NEGATED_BLOCKED_LABEL_RE = re.compile(
+    r"\b(?:un|not)[-_ ]+(?:blocked|claimed)\b",
     re.I,
 )
 
@@ -330,6 +336,12 @@ def safe_file_path(path: str):
 
 def labels(issue):
     return [l["name"] for l in issue.get("labels", [])]
+
+
+def _is_blocked_label(label: str) -> bool:
+    normalized = re.sub(r"[-_]+", " ", label)
+    unnegated = NEGATED_BLOCKED_LABEL_RE.sub(" ", normalized)
+    return bool(BLOCKED_LABELS_RE.search(unnegated))
 
 
 def _days_since(iso_str: str | None) -> int | None:
@@ -646,7 +658,7 @@ def score_breakdown(
             }
         )
 
-    blocked_matches = [lbl for lbl in raw_labels if BLOCKED_LABELS_RE.search(lbl)]
+    blocked_matches = [lbl for lbl in raw_labels if _is_blocked_label(lbl)]
     if blocked_matches:
         points -= 25
         risk_flags.append("blocked_label")

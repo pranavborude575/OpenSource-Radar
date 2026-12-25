@@ -2,8 +2,12 @@ import base64
 import datetime
 import hashlib
 import os
+import re
 import secrets
+import smtplib
+import ssl
 import time
+from email.message import EmailMessage
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlparse
 
@@ -12,6 +16,11 @@ from dotenv import load_dotenv
 load_dotenv(Path(__file__).with_name(".env"))
 
 import httpx
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHashError, VerifyMismatchError
+from cryptography.fernet import Fernet, InvalidToken
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
@@ -42,13 +51,29 @@ from github_api import (
 from gsoc import ORGS, UNANNOUNCED_YEARS
 from store import (
     PIPELINE_STAGES,
+    consume_auth_token,
+    create_auth_token,
+    create_email_user,
+    create_google_user,
+    create_server_session,
     get_plan,
+    get_server_session,
+    get_user_by_email,
+    get_user_by_google_sub,
+    get_user_by_id,
+    link_google_to_user,
+    mark_user_email_verified,
+    normalize_email,
     remote as using_supabase,
     remove_saved,
+    revoke_all_user_sessions,
+    revoke_server_session,
     save,
     save_plan,
     saved,
+    update_google_profile_fields,
     update_saved_stage,
+    update_user_password,
 )
 
 FRONT = os.getenv("FRONTEND_URL", "http://localhost:5173").rstrip("/")
@@ -58,6 +83,11 @@ DEFAULT_SESSION_KEY_PATH = Path(__file__).with_name(".radar-session-key")
 SESSION_TTL_SECONDS = max(300, int(os.getenv("SESSION_TTL_SECONDS", "43200")))
 OAUTH_TX_TTL_SECONDS = 600
 OAUTH_TX_MAX_ENTRIES = 512
+VERIFY_TOKEN_TTL_SECONDS = 86400
+RESET_TOKEN_TTL_SECONDS = 1800
+
+PASSWORD_HASHER = PasswordHasher()
+_DUMMY_PASSWORD_HASH = PASSWORD_HASHER.hash("Dummy-Constant-Timing-Check-9!")
 
 
 def resolve_session_secret(
@@ -147,10 +177,86 @@ CROSS_SITE = SECURE and (urlparse(FRONT).netloc != urlparse(BACK).netloc)
 
 router = APIRouter()
 
-# Tokens and identity records are kept strictly in server memory; the HTTP-only cookie holds only an opaque sid.
-sessions: dict[str, dict] = {}
 # OAuth state/nonce/PKCE transactions live strictly server-side; the cookie carries only an opaque tx reference.
 oauth_transactions: dict[str, dict] = {}
+
+
+def build_token_cipher(session_secret: str, explicit_enc_key: str | None = None) -> Fernet:
+    """Derive a domain-separated Fernet AEAD cipher for encrypting server-side OAuth tokens at rest."""
+    enc_raw = (
+        explicit_enc_key
+        if explicit_enc_key is not None
+        else (os.getenv("SESSION_ENCRYPTION_KEY") or "")
+    ).strip()
+    material = enc_raw.encode("utf-8") if enc_raw else session_secret.encode("utf-8")
+    hkdf = HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=b"opensource-radar-session-token-v1",
+        info=b"github-oauth-access-token",
+    )
+    key = base64.urlsafe_b64encode(hkdf.derive(material))
+    return Fernet(key)
+
+
+def _encrypt_secret(cipher: Fernet, raw: str) -> str:
+    return "v1:" + cipher.encrypt(raw.encode("utf-8")).decode("ascii")
+
+
+def _decrypt_secret(cipher: Fernet, enc: str | None) -> str | None:
+    if not enc or not isinstance(enc, str) or not enc.startswith("v1:"):
+        return None
+    try:
+        return cipher.decrypt(enc[3:].encode("ascii")).decode("utf-8")
+    except (InvalidToken, ValueError):
+        return None
+
+
+def _request_cipher(r: Request) -> Fernet:
+    cipher = getattr(r.app.state, "token_cipher", None)
+    if cipher is not None:
+        return cipher
+    return build_token_cipher(resolve_session_secret())
+
+
+class SlidingWindowLimiter:
+    def __init__(self, max_keys: int = 2048):
+        self._buckets: dict[str, list[float]] = {}
+        self._max_keys = max_keys
+
+    def clear(self):
+        self._buckets.clear()
+
+    def check(self, key: str, limit: int, window_seconds: int):
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        if len(self._buckets) >= self._max_keys:
+            self._buckets.clear()
+        events = [ts for ts in self._buckets.get(key, []) if ts > cutoff]
+        if len(events) >= limit:
+            retry_after = max(1, int(window_seconds - (now - events[0])))
+            self._buckets[key] = events
+            raise HTTPException(
+                429,
+                f"Too many authentication attempts. Try again in {retry_after} seconds.",
+                headers={"Retry-After": str(retry_after)},
+            )
+        events.append(now)
+        self._buckets[key] = events
+
+
+auth_limiter = SlidingWindowLimiter()
+
+
+def _client_ip(r: Request) -> str:
+    return (r.client.host if r.client else None) or "unknown"
+
+
+def _rate_limit(r: Request, bucket: str, limit: int, window_seconds: int, suffix: str = ""):
+    ip = _client_ip(r)
+    auth_limiter.check(f"{bucket}:ip:{ip}", limit * 2, window_seconds)
+    if suffix:
+        auth_limiter.check(f"{bucket}:key:{ip}:{suffix}", limit, window_seconds)
 
 
 def _prune_oauth_transactions(now: float | None = None):
@@ -193,20 +299,66 @@ def _purge_sid_transactions(sid: str | None):
         oauth_transactions.pop(k, None)
 
 
+def _revoke_user_sessions(user_id: str | None):
+    if not user_id:
+        return
+    revoke_all_user_sessions(user_id)
+    for k in [k for k, v in oauth_transactions.items() if v.get("user_id") == user_id]:
+        oauth_transactions.pop(k, None)
+
+
+def _hydrate_session(db_sess: dict, cipher: Fernet) -> dict | None:
+    user_rec = get_user_by_id(db_sess["user_id"])
+    if not user_rec:
+        return None
+    gh_info = None
+    if db_sess.get("github_connected") and db_sess.get("github_token_enc"):
+        decrypted_tok = _decrypt_secret(cipher, db_sess["github_token_enc"])
+        if decrypted_tok:
+            meta = dict(db_sess.get("github_data") or {})
+            gh_info = {**meta, "token": decrypted_tok}
+    return {
+        "provider": db_sess["provider"],
+        "user_id": user_rec["id"],
+        "sub": user_rec.get("google_sub"),
+        "owner": user_rec["storage_owner"],
+        "email": user_rec.get("email"),
+        "email_verified": bool(user_rec.get("email_verified")),
+        "name": user_rec.get("full_name") or user_rec.get("email") or "Radar User",
+        "picture": user_rec.get("picture"),
+        "google_linked": bool(user_rec.get("google_sub")),
+        "has_password": bool(user_rec.get("password_hash")),
+        "expires_at": db_sess["expires_at"],
+        "github": gh_info,
+    }
+
+
 def _active_session(r: Request) -> dict:
     sid = r.session.get("sid")
-    if not sid:
+    if not sid or not isinstance(sid, str):
         return {}
-    sess = sessions.get(sid)
-    if not sess:
+    db_sess = get_server_session(sid)
+    if not db_sess:
         r.session.pop("sid", None)
         r.session.pop("issued_at", None)
         return {}
-    if time.time() >= sess.get("expires_at", 0):
-        sessions.pop(sid, None)
+    hydrated = _hydrate_session(db_sess, _request_cipher(r))
+    if not hydrated:
+        revoke_server_session(sid)
         r.session.pop("sid", None)
         r.session.pop("issued_at", None)
         return {}
+    return hydrated
+
+
+def require_session(r: Request) -> dict:
+    sess = _active_session(r)
+    if not sess or not sess.get("owner"):
+        raise HTTPException(
+            401,
+            "Your session expired or ended. Please sign in again.",
+            headers={"X-Radar-Auth-Error": "session_expired"},
+        )
     return sess
 
 
@@ -215,12 +367,7 @@ def identity(r: Request) -> dict:
 
 
 def user(r: Request) -> str:
-    sess = _active_session(r)
-    if sess.get("owner"):
-        return sess["owner"]
-    if "guest" not in r.session:
-        r.session["guest"] = secrets.token_hex(16)
-    return "guest:" + r.session["guest"]
+    return require_session(r)["owner"]
 
 
 def token(r: Request) -> str | None:
@@ -228,10 +375,224 @@ def token(r: Request) -> str | None:
     return gh_info.get("token")
 
 
+def _ensure_csrf(r: Request) -> str:
+    tok = r.session.get("csrf")
+    if not isinstance(tok, str) or len(tok) < 20:
+        tok = secrets.token_urlsafe(32)
+        r.session["csrf"] = tok
+    return tok
+
+
 def check_origin(r: Request):
     origin = r.headers.get("origin")
-    if origin is not None and origin not in ALLOWED_ORIGINS:
-        raise HTTPException(403, "Origin not allowed")
+    if origin is not None:
+        if origin not in ALLOWED_ORIGINS:
+            raise HTTPException(403, "Origin not allowed")
+        return
+    referer = r.headers.get("referer")
+    if referer:
+        parsed = urlparse(referer)
+        ref_origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else ""
+        if ref_origin and ref_origin not in ALLOWED_ORIGINS:
+            raise HTTPException(403, "Origin not allowed")
+
+
+def verify_csrf(r: Request):
+    check_origin(r)
+    expected = r.session.get("csrf")
+    provided = r.headers.get("x-csrf-token")
+    if not isinstance(expected, str) or not expected or not isinstance(provided, str) or not provided:
+        raise HTTPException(403, "Missing or invalid CSRF token. Reload the page and retry.")
+    if not secrets.compare_digest(provided, expected):
+        raise HTTPException(403, "Invalid CSRF token. Reload the page and retry.")
+
+
+def validate_email_address(raw: str) -> str:
+    norm = normalize_email(raw)
+    if (
+        not norm
+        or len(norm) > 254
+        or any(ord(ch) < 32 for ch in norm)
+        or not re.fullmatch(r"[^@\s<>()\[\],;:\\\"]+@[^@\s<>()\[\],;:\\\"]+\.[^@\s<>()\[\],;:\\\"]+", norm)
+    ):
+        raise HTTPException(400, "Enter a valid email address.")
+    return norm
+
+
+def validate_full_name(raw: str) -> str:
+    cleaned = " ".join((raw or "").strip().split())
+    if len(cleaned) < 2 or len(cleaned) > 80 or any(ord(ch) < 32 for ch in cleaned):
+        raise HTTPException(400, "Full name must be between 2 and 80 characters.")
+    return cleaned
+
+
+def validate_password_strength(password: str, email: str = "") -> str:
+    if not isinstance(password, str) or len(password) < 8 or len(password) > 128:
+        raise HTTPException(400, "Password must be between 8 and 128 characters.")
+    if len(password.encode("utf-8")) > 1024:
+        raise HTTPException(400, "Password exceeds maximum length.")
+    if any(ord(ch) < 32 for ch in password):
+        raise HTTPException(400, "Password contains invalid control characters.")
+    if not re.search(r"[a-z]", password) or not re.search(r"[A-Z]", password) or not re.search(r"\d", password):
+        raise HTTPException(
+            400,
+            "Password must include at least one uppercase letter, one lowercase letter, and one number.",
+        )
+    if email and normalize_email(password) == normalize_email(email):
+        raise HTTPException(400, "Password cannot be identical to your email address.")
+    return password
+
+
+def verify_password(password_hash: str | None, candidate: str) -> bool:
+    if not password_hash:
+        try:
+            PASSWORD_HASHER.verify(_DUMMY_PASSWORD_HASH, candidate or "")
+        except (VerifyMismatchError, InvalidHashError):
+            pass
+        return False
+    try:
+        return bool(PASSWORD_HASHER.verify(password_hash, candidate))
+    except (VerifyMismatchError, InvalidHashError):
+        return False
+
+
+def active_email_provider() -> str | None:
+    """Return active email provider ('resend' or 'smtp') only when all prerequisites are present."""
+    configured = (os.getenv("EMAIL_PROVIDER") or "").strip().lower()
+    resend_ready = bool(
+        (os.getenv("RESEND_API_KEY") or "").strip() and (os.getenv("RESEND_FROM") or "").strip()
+    )
+    smtp_ready = bool(
+        (os.getenv("SMTP_HOST") or "").strip() and (os.getenv("SMTP_FROM") or "").strip()
+    )
+    if configured == "resend":
+        return "resend" if resend_ready else None
+    if configured == "smtp":
+        return "smtp" if smtp_ready else None
+    if configured:
+        return None
+    if resend_ready:
+        return "resend"
+    if smtp_ready:
+        return "smtp"
+    return None
+
+
+def is_email_delivery_configured() -> bool:
+    return active_email_provider() is not None
+
+
+def is_smtp_configured() -> bool:
+    return is_email_delivery_configured()
+
+
+def _send_via_resend(to_email: str, subject: str, body: str) -> bool:
+    api_key = (os.getenv("RESEND_API_KEY") or "").strip()
+    sender = (os.getenv("RESEND_FROM") or "").strip()
+    if not api_key or not sender or any(ord(ch) < 32 for ch in sender + to_email + subject):
+        raise RuntimeError("Resend configuration incomplete")
+    with httpx.Client(timeout=15) as client:
+        resp = client.post(
+            "https://api.resend.com/emails",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "from": sender,
+                "to": [to_email],
+                "subject": subject,
+                "text": body,
+            },
+        )
+    if resp.status_code >= 400:
+        raise RuntimeError(f"Resend delivery failed ({resp.status_code})")
+    return True
+
+
+def _send_via_smtp(to_email: str, subject: str, body: str) -> bool:
+    host = (os.getenv("SMTP_HOST") or "").strip()
+    sender = (os.getenv("SMTP_FROM") or "").strip()
+    if not host or not sender:
+        return False
+    port = int(os.getenv("SMTP_PORT", "587"))
+    smtp_user = (os.getenv("SMTP_USER") or "").strip()
+    smtp_password = os.getenv("SMTP_PASSWORD") or ""
+    use_ssl = os.getenv("SMTP_USE_SSL", "").lower() in ("1", "true", "yes")
+    use_tls = os.getenv("SMTP_USE_TLS", "true").lower() in ("1", "true", "yes")
+
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = sender
+    msg["To"] = to_email
+    msg.set_content(body)
+
+    context = ssl.create_default_context()
+    if use_ssl or port == 465:
+        with smtplib.SMTP_SSL(host, port, timeout=15, context=context) as server:
+            if smtp_user:
+                server.login(smtp_user, smtp_password)
+            server.send_message(msg)
+    else:
+        with smtplib.SMTP(host, port, timeout=15) as server:
+            server.ehlo()
+            if use_tls:
+                server.starttls(context=context)
+                server.ehlo()
+            if smtp_user:
+                server.login(smtp_user, smtp_password)
+            server.send_message(msg)
+    return True
+
+
+def send_auth_email(to_email: str, subject: str, body: str) -> bool:
+    provider = active_email_provider()
+    if provider == "resend":
+        return _send_via_resend(to_email, subject, body)
+    if provider == "smtp":
+        return _send_via_smtp(to_email, subject, body)
+    return False
+
+
+def _sanitize_github_meta(github: dict | None) -> dict | None:
+    if not github or not isinstance(github, dict):
+        return None
+    return {
+        "login": github.get("login"),
+        "avatar": github.get("avatar"),
+        "name": github.get("name"),
+        "html_url": github.get("html_url"),
+        "public_repos": github.get("public_repos", 0),
+        "followers": github.get("followers", 0),
+    }
+
+
+def _create_user_session(r: Request, user_rec: dict, provider: str, github: dict | None = None) -> dict:
+    old_sid = r.session.pop("sid", None)
+    if isinstance(old_sid, str) and old_sid:
+        revoke_server_session(old_sid)
+        _purge_sid_transactions(old_sid)
+    old_gh_tx = r.session.pop("oauth_github_tx", None)
+    if isinstance(old_gh_tx, str):
+        oauth_transactions.pop(old_gh_tx, None)
+
+    cipher = _request_cipher(r)
+    gh_tok = github.get("token") if isinstance(github, dict) else None
+    gh_meta = _sanitize_github_meta(github) if gh_tok else None
+    gh_enc = _encrypt_secret(cipher, gh_tok) if gh_tok else None
+
+    new_sid, db_sess = create_server_session(
+        user_rec["id"],
+        user_rec["storage_owner"],
+        provider,
+        SESSION_TTL_SECONDS,
+        github_data=gh_meta,
+        github_token_enc=gh_enc,
+    )
+    r.session["sid"] = new_sid
+    r.session["issued_at"] = time.time()
+    _ensure_csrf(r)
+    return _hydrate_session(db_sess, cipher) or {}
 
 
 def _pkce_challenge(verifier: str) -> str:
@@ -261,6 +622,7 @@ def _verify_google_id_token(raw_id_token: str, expected_nonce: str, client_id: s
 @router.get("/api/health")
 def health():
     required_base = ["FRONTEND_URL", "BACKEND_URL"] + (["SESSION_SECRET"] if SECURE else [])
+    email_prov = active_email_provider()
     return {
         "status": "ok",
         "google_oauth": bool(os.getenv("GOOGLE_CLIENT_ID") and os.getenv("GOOGLE_CLIENT_SECRET")),
@@ -271,6 +633,20 @@ def health():
         "oauth_callback_url": BACK + "/api/auth/callback",
         "github_scope": "read:user",
         "oauth_required_env": ["GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET"] + required_base,
+        "email_delivery": bool(email_prov),
+        "email_provider": email_prov,
+        "email_required_env": [
+            "EMAIL_PROVIDER",
+            "RESEND_API_KEY",
+            "RESEND_FROM",
+            "SMTP_HOST",
+            "SMTP_PORT",
+            "SMTP_USER",
+            "SMTP_PASSWORD",
+            "SMTP_FROM",
+        ],
+        "session_persistence": "supabase" if using_supabase() else "sqlite",
+        "storage_backend": "supabase" if using_supabase() else "sqlite",
         "github_token": bool(os.getenv("GITHUB_TOKEN")),
         "gemini": bool(os.getenv("GEMINI_API_KEY")),
         "supabase": using_supabase(),
@@ -280,7 +656,8 @@ def health():
 
 
 @router.get("/api/catalog")
-def catalog():
+def catalog(r: Request):
+    require_session(r)
     return {
         "types": list(TYPES),
         "languages": sorted(LANGS),
@@ -299,16 +676,21 @@ def catalog():
 
 @router.get("/api/me")
 def me(r: Request):
+    csrf_tok = _ensure_csrf(r)
     sess = _active_session(r)
     gh_info = sess.get("github")
     return {
         "authenticated": bool(sess),
+        "csrf_token": csrf_tok,
         "provider": sess.get("provider"),
+        "user_id": sess.get("user_id"),
         "sub": sess.get("sub"),
         "name": sess.get("name"),
         "email": sess.get("email"),
         "email_verified": sess.get("email_verified"),
         "picture": sess.get("picture"),
+        "google_linked": bool(sess.get("google_linked")),
+        "has_password": bool(sess.get("has_password")),
         "expires_at": sess.get("expires_at"),
         "github_connected": bool(gh_info),
         "github": (
@@ -329,8 +711,279 @@ def me(r: Request):
     }
 
 
+class RegisterPayload(BaseModel):
+    full_name: str
+    email: str
+    password: str
+    confirm_password: str
+
+
+@router.post("/api/auth/register")
+def register_account(r: Request, payload: RegisterPayload):
+    verify_csrf(r)
+    _rate_limit(r, "register", 8, 600)
+    full_name = validate_full_name(payload.full_name)
+    email = validate_email_address(payload.email)
+    if payload.password != payload.confirm_password:
+        raise HTTPException(400, "Passwords do not match.")
+    validate_password_strength(payload.password, email)
+
+    if get_user_by_email(email):
+        raise HTTPException(
+            409,
+            "An account with this email already exists. Sign in or use Forgot Password.",
+        )
+
+    pw_hash = PASSWORD_HASHER.hash(payload.password)
+    created = create_email_user(full_name, email, pw_hash)
+    if not created:
+        raise HTTPException(409, "An account with this email already exists.")
+
+    verify_token = create_auth_token(created["id"], "verify_email", VERIFY_TOKEN_TTL_SECONDS)
+    if is_email_delivery_configured():
+        verify_link = f"{FRONT}?verify_token={quote(verify_token)}"
+        sent_ok = False
+        try:
+            sent_ok = bool(
+                send_auth_email(
+                    email,
+                    "Verify your OpenSource Radar email address",
+                    (
+                        f"Hello {created['full_name']},\n\n"
+                        "Confirm your email address to activate your OpenSource Radar account:\n"
+                        f"{verify_link}\n\n"
+                        "This single-use link expires in 24 hours. If you did not register, ignore this message.\n"
+                    ),
+                )
+            )
+        except (RuntimeError, OSError, httpx.HTTPError):
+            sent_ok = False
+
+        if sent_ok:
+            return {
+                "ok": True,
+                "email_verification_required": True,
+                "email_sent": True,
+                "email_delivery": True,
+                "message": "Account created. Check your inbox for the verification link before signing in.",
+            }
+        return {
+            "ok": True,
+            "email_verification_required": True,
+            "email_sent": False,
+            "email_delivery": True,
+            "message": "Account created, but sending the verification email failed. Please retry resending verification shortly.",
+        }
+
+    return {
+        "ok": True,
+        "email_verification_required": True,
+        "email_sent": False,
+        "email_delivery": False,
+        "message": "Account created (pending verification). Email verification delivery is currently unavailable on this server.",
+    }
+
+
+class VerifyEmailPayload(BaseModel):
+    token: str
+
+
+@router.post("/api/auth/verify-email")
+def verify_email(r: Request, payload: VerifyEmailPayload):
+    verify_csrf(r)
+    _rate_limit(r, "verify", 15, 600)
+    uid = consume_auth_token(payload.token.strip(), "verify_email")
+    if not uid:
+        raise HTTPException(400, "Verification token is invalid or has expired.")
+    verified_user = mark_user_email_verified(uid)
+    if not verified_user:
+        raise HTTPException(404, "Account not found.")
+    return {"ok": True, "verified": True, "message": "Email address verified. You can now sign in."}
+
+
+class ResendVerificationPayload(BaseModel):
+    email: str
+
+
+@router.post("/api/auth/resend-verification")
+def resend_verification(r: Request, payload: ResendVerificationPayload):
+    verify_csrf(r)
+    email = validate_email_address(payload.email)
+    _rate_limit(r, "forgot", 5, 600, suffix=email)
+    if not is_email_delivery_configured():
+        raise HTTPException(
+            503,
+            "Email verification delivery is currently unavailable on this server.",
+        )
+    u = get_user_by_email(email)
+    if u and u.get("password_hash") and not u.get("email_verified"):
+        tok = create_auth_token(u["id"], "verify_email", VERIFY_TOKEN_TTL_SECONDS)
+        verify_link = f"{FRONT}?verify_token={quote(tok)}"
+        try:
+            send_auth_email(
+                email,
+                "Verify your OpenSource Radar email address",
+                (
+                    f"Hello {u['full_name']},\n\n"
+                    f"Confirm your OpenSource Radar account:\n{verify_link}\n\n"
+                    "This single-use link expires in 24 hours.\n"
+                ),
+            )
+        except (RuntimeError, OSError, httpx.HTTPError):
+            # Preserve generic response regardless of downstream provider failure.
+            pass
+    return {
+        "ok": True,
+        "message": "If an unverified Radar account exists for that email, a verification link has been sent.",
+    }
+
+
+class LoginPayload(BaseModel):
+    email: str
+    password: str
+
+
+@router.post("/api/auth/login")
+def password_login(r: Request, payload: LoginPayload):
+    verify_csrf(r)
+    email = validate_email_address(payload.email)
+    _rate_limit(r, "login", 10, 300, suffix=email)
+    if not payload.password:
+        raise HTTPException(400, "Password is required.")
+
+    user_rec = get_user_by_email(email)
+    pw_hash = user_rec.get("password_hash") if user_rec else None
+    if not verify_password(pw_hash, payload.password):
+        raise HTTPException(401, "Invalid email or password.")
+    if not user_rec or not user_rec.get("email_verified"):
+        raise HTTPException(
+            403,
+            "Verify your email address before signing in. Check your inbox or request a new verification link.",
+        )
+
+    sess_data = _create_user_session(r, user_rec, provider="email")
+    return {
+        "ok": True,
+        "authenticated": True,
+        "user": {
+            "user_id": user_rec["id"],
+            "name": sess_data["name"],
+            "email": sess_data["email"],
+            "email_verified": sess_data["email_verified"],
+            "provider": "email",
+        },
+    }
+
+
+class ForgotPasswordPayload(BaseModel):
+    email: str
+
+
+@router.post("/api/auth/forgot-password")
+def forgot_password(r: Request, payload: ForgotPasswordPayload):
+    verify_csrf(r)
+    email = validate_email_address(payload.email)
+    _rate_limit(r, "forgot", 5, 600, suffix=email)
+    if not is_email_delivery_configured():
+        raise HTTPException(
+            503,
+            "Password reset emails are currently unavailable on this server.",
+        )
+    user_rec = get_user_by_email(email)
+    if user_rec and user_rec.get("password_hash"):
+        reset_tok = create_auth_token(user_rec["id"], "reset_password", RESET_TOKEN_TTL_SECONDS)
+        reset_link = f"{FRONT}?reset_token={quote(reset_tok)}"
+        try:
+            send_auth_email(
+                email,
+                "Reset your OpenSource Radar password",
+                (
+                    f"Hello {user_rec['full_name']},\n\n"
+                    "Use this single-use link (valid for 30 minutes) to set a new OpenSource Radar password:\n"
+                    f"{reset_link}\n\n"
+                    "If you did not request a password reset, you can ignore this email.\n"
+                ),
+            )
+        except (RuntimeError, OSError, httpx.HTTPError):
+            # Return the same generic confirmation for known and unknown emails even when delivery errors occur.
+            pass
+    return {
+        "ok": True,
+        "email_sent": True,
+        "message": "If an account with a Radar password matches that email, a password reset link has been sent.",
+    }
+
+
+class ResetPasswordPayload(BaseModel):
+    token: str
+    password: str
+    confirm_password: str
+
+
+@router.post("/api/auth/reset-password")
+def reset_password(r: Request, payload: ResetPasswordPayload):
+    verify_csrf(r)
+    _rate_limit(r, "reset", 10, 600)
+    if payload.password != payload.confirm_password:
+        raise HTTPException(400, "Passwords do not match.")
+    validate_password_strength(payload.password)
+    uid = consume_auth_token(payload.token.strip(), "reset_password")
+    if not uid:
+        raise HTTPException(400, "Password reset token is invalid or has expired.")
+    user_rec = get_user_by_id(uid)
+    if not user_rec:
+        raise HTTPException(404, "Account not found.")
+    new_hash = PASSWORD_HASHER.hash(payload.password)
+    update_user_password(uid, new_hash)
+    # Invalidate every existing active session for this user after password change.
+    _revoke_user_sessions(uid)
+    r.session.pop("sid", None)
+    return {"ok": True, "message": "Password reset complete. Sign in with your new password."}
+
+
+class SetPasswordPayload(BaseModel):
+    current_password: str = ""
+    password: str
+    confirm_password: str
+
+
+@router.post("/api/auth/set-password")
+def set_account_password(r: Request, payload: SetPasswordPayload):
+    verify_csrf(r)
+    sess = require_session(r)
+    uid = sess.get("user_id")
+    user_rec = get_user_by_id(uid) if uid else None
+    if not user_rec:
+        raise HTTPException(404, "User account not found.")
+    if payload.password != payload.confirm_password:
+        raise HTTPException(400, "Passwords do not match.")
+    validate_password_strength(payload.password, user_rec.get("email", ""))
+    if user_rec.get("password_hash"):
+        if not verify_password(user_rec["password_hash"], payload.current_password):
+            raise HTTPException(401, "Current Radar password is incorrect.")
+    new_hash = PASSWORD_HASHER.hash(payload.password)
+    update_user_password(uid, new_hash)
+    sess["has_password"] = True
+    return {"ok": True, "has_password": True, "message": "Radar password saved."}
+
+
 @router.get("/api/auth/google")
-def google_login(r: Request):
+def google_login(r: Request, intent: str = "login"):
+    if intent not in ("login", "link"):
+        raise HTTPException(400, "Invalid Google authentication intent")
+    tx_extra: dict = {"provider": "google", "intent": intent}
+    if intent == "link":
+        sess = require_session(r)
+        current_sid = r.session.get("sid")
+        if not current_sid or not sess.get("user_id"):
+            raise HTTPException(401, "Sign in before linking a Google account.")
+        if not sess.get("email_verified"):
+            raise HTTPException(403, "Verify your account email before linking Google.")
+        tx_extra["sid"] = current_sid
+        tx_extra["user_id"] = sess["user_id"]
+        tx_extra["owner"] = sess["owner"]
+        tx_extra["expected_email"] = normalize_email(sess.get("email") or "")
+
     cid = os.getenv("GOOGLE_CLIENT_ID")
     if not cid or not os.getenv("GOOGLE_CLIENT_SECRET"):
         raise HTTPException(503, "Configure GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in backend/.env first")
@@ -342,7 +995,7 @@ def google_login(r: Request):
         r,
         "oauth_google_tx",
         {
-            "provider": "google",
+            **tx_extra,
             "state": state,
             "nonce": nonce,
             "code_verifier": verifier,
@@ -417,41 +1070,65 @@ async def google_callback(
     except Exception as exc:
         raise HTTPException(401, "Google ID token verification failed") from exc
 
-    # Rotate session ID on authentication; never merge guest data into Google identity.
-    old_sid = r.session.pop("sid", None)
-    if old_sid:
-        sessions.pop(old_sid, None)
-        _purge_sid_transactions(old_sid)
-    old_gh_tx = r.session.pop("oauth_github_tx", None)
-    if isinstance(old_gh_tx, str):
-        oauth_transactions.pop(old_gh_tx, None)
-
-    now = time.time()
-    new_sid = secrets.token_urlsafe(32)
     sub = claims["sub"]
-    sessions[new_sid] = {
-        "provider": "google",
-        "sub": sub,
-        "owner": f"google:{sub}",
-        "email": claims.get("email"),
-        "email_verified": bool(claims.get("email_verified")),
-        "name": claims.get("name") or claims.get("email") or "Google User",
-        "picture": claims.get("picture"),
-        "created_at": now,
-        "expires_at": now + SESSION_TTL_SECONDS,
-        "github": None,
-    }
-    r.session["sid"] = new_sid
-    r.session["issued_at"] = now
+    claims_email = normalize_email(claims.get("email") or "")
+    claims_email_verified = bool(claims.get("email_verified"))
+
+    if tx.get("intent") == "link":
+        current_sid = r.session.get("sid")
+        live_db = get_server_session(current_sid) if isinstance(current_sid, str) else None
+        if not live_db or current_sid != tx.get("sid") or live_db.get("user_id") != tx.get("user_id"):
+            raise HTTPException(
+                401,
+                "Active session ended or changed while linking Google.",
+                headers={"X-Radar-Auth-Error": "session_expired"},
+            )
+        if not claims_email_verified or claims_email != tx.get("expected_email"):
+            return RedirectResponse(
+                f"{FRONT}?auth_error={quote('Google account verified email must match your verified Radar email to link.')}"
+            )
+        existing_google_owner = get_user_by_google_sub(sub)
+        if existing_google_owner and existing_google_owner["id"] != tx["user_id"]:
+            return RedirectResponse(
+                f"{FRONT}?auth_error={quote('This Google account is already linked to another Radar account.')}"
+            )
+        live_sess = _hydrate_session(live_db, _request_cipher(r))
+        if not live_sess:
+            raise HTTPException(401, "Session ended.", headers={"X-Radar-Auth-Error": "session_expired"})
+        updated_user = link_google_to_user(tx["user_id"], sub, claims.get("picture"))
+        if not updated_user:
+            raise HTTPException(404, "Account not found.")
+        _create_user_session(r, updated_user, provider=live_sess.get("provider", "email"), github=live_sess.get("github"))
+        return RedirectResponse(FRONT)
+
+    # Normal Google login: match strictly on stable Google sub (NEVER auto-link merely by email!).
+    user_rec = get_user_by_google_sub(sub)
+    if not user_rec:
+        existing_email_user = get_user_by_email(claims_email) if claims_email else None
+        if existing_email_user:
+            return RedirectResponse(
+                f"{FRONT}?auth_error={quote('An account with this email already exists. Sign in with your Radar password and explicitly link Google in Settings.')}"
+            )
+        user_rec = create_google_user(
+            sub,
+            claims_email,
+            claims.get("name") or claims_email or "Google User",
+            claims_email_verified,
+            claims.get("picture"),
+        )
+    else:
+        refreshed = update_google_profile_fields(user_rec["id"], claims.get("name"), claims.get("picture"))
+        if refreshed:
+            user_rec = refreshed
+
+    _create_user_session(r, user_rec, provider="google")
     return RedirectResponse(FRONT)
 
 
 @router.get("/api/auth/github")
 def login(r: Request):
-    sess = _active_session(r)
+    sess = require_session(r)
     current_sid = r.session.get("sid")
-    if not sess or not current_sid:
-        raise HTTPException(401, "Sign in with Google before linking your GitHub account")
     cid = os.getenv("GITHUB_CLIENT_ID")
     if not cid or not os.getenv("GITHUB_CLIENT_SECRET"):
         raise HTTPException(503, "Configure GitHub OAuth client ID and secret in backend/.env first")
@@ -463,6 +1140,7 @@ def login(r: Request):
             "provider": "github",
             "state": state,
             "sid": current_sid,
+            "user_id": sess.get("user_id"),
             "owner": sess.get("owner"),
         },
     )
@@ -532,25 +1210,24 @@ async def callback(
         raise HTTPException(400, "GitHub OAuth failed")
     u = await gh("/user", access, nocache=True)
 
-    # Re-verify after network awaits so concurrent logout, disconnect, or link rotation cannot resurrect stale session.
-    live_sess = sessions.get(current_sid)
+    # Re-verify persistent session after network awaits and atomically claim/revoke current_sid
+    live_db = get_server_session(current_sid)
+    user_rec = get_user_by_id(live_db["user_id"]) if live_db else None
     if (
-        not live_sess
-        or time.time() >= live_sess.get("expires_at", 0)
-        or live_sess.get("owner") != tx.get("owner")
+        not live_db
+        or not user_rec
+        or live_db.get("storage_owner") != tx.get("owner")
+        or not revoke_server_session(current_sid)
     ):
         raise HTTPException(
             401,
-            "Google session ended, expired, or rotated while linking GitHub; sign in and retry.",
+            "Session ended, expired, or rotated while linking GitHub; sign in and retry.",
+            headers={"X-Radar-Auth-Error": "session_expired"},
         )
 
-    sessions.pop(current_sid, None)
     _purge_sid_transactions(current_sid)
-    new_sid = secrets.token_urlsafe(32)
-    updated_sess = dict(live_sess)
-    updated_sess["expires_at"] = time.time() + SESSION_TTL_SECONDS
-    updated_sess["github"] = {
-        "token": access,
+    cipher = _request_cipher(r)
+    gh_meta = {
         "login": u["login"],
         "avatar": u.get("avatar_url"),
         "name": u.get("name"),
@@ -558,27 +1235,37 @@ async def callback(
         "public_repos": u.get("public_repos", 0),
         "followers": u.get("followers", 0),
     }
-    sessions[new_sid] = updated_sess
+    new_sid, _ = create_server_session(
+        user_rec["id"],
+        user_rec["storage_owner"],
+        live_db["provider"],
+        SESSION_TTL_SECONDS,
+        github_data=gh_meta,
+        github_token_enc=_encrypt_secret(cipher, access),
+    )
     r.session["sid"] = new_sid
     return RedirectResponse(FRONT)
 
 
 @router.post("/api/auth/github/disconnect")
 def disconnect_github(r: Request):
-    check_origin(r)
-    sess = _active_session(r)
-    if not sess:
-        raise HTTPException(401, "Sign in with Google first")
+    verify_csrf(r)
+    sess = require_session(r)
     old_sid = r.session.get("sid")
-    sessions.pop(old_sid, None)
-    _purge_sid_transactions(old_sid)
+    if isinstance(old_sid, str) and old_sid:
+        revoke_server_session(old_sid)
+        _purge_sid_transactions(old_sid)
     old_gh_tx = r.session.pop("oauth_github_tx", None)
     if isinstance(old_gh_tx, str):
         oauth_transactions.pop(old_gh_tx, None)
-    new_sid = secrets.token_urlsafe(32)
-    updated = dict(sess)
-    updated["github"] = None
-    sessions[new_sid] = updated
+    new_sid, _ = create_server_session(
+        sess["user_id"],
+        sess["owner"],
+        sess.get("provider", "email"),
+        SESSION_TTL_SECONDS,
+        github_data=None,
+        github_token_enc=None,
+    )
     r.session["sid"] = new_sid
     return {
         "ok": True,
@@ -589,17 +1276,18 @@ def disconnect_github(r: Request):
 
 @router.post("/api/auth/logout")
 def logout(r: Request):
-    check_origin(r)
+    verify_csrf(r)
     old_sid = r.session.pop("sid", None)
-    sessions.pop(old_sid, None)
-    _purge_sid_transactions(old_sid)
+    if isinstance(old_sid, str) and old_sid:
+        revoke_server_session(old_sid)
+        _purge_sid_transactions(old_sid)
     for tx_key in ("oauth_google_tx", "oauth_github_tx"):
         old_tx = r.session.pop(tx_key, None)
         if isinstance(old_tx, str):
             oauth_transactions.pop(old_tx, None)
     r.session.pop("issued_at", None)
     r.session.pop("guest", None)
-    return {"ok": True}
+    return {"ok": True, "csrf_token": _ensure_csrf(r)}
 
 
 @router.get("/api/discover")
@@ -615,6 +1303,7 @@ async def search(
     hide_stale: bool = False,
     hide_risky: bool = False,
 ):
+    require_session(r)
     return await discover(
         kind,
         language,
@@ -631,11 +1320,13 @@ async def search(
 
 @router.get("/api/analyze/{owner}/{repo}/{number}")
 async def details(r: Request, owner: str, repo: str, number: int):
+    require_session(r)
     return await analyze(owner + "/" + repo, number, token(r))
 
 
 @router.get("/api/files/{owner}/{repo}")
 async def list_files(r: Request, owner: str, repo: str, branch: str = "", q: str = ""):
+    require_session(r)
     return await repo_files(owner + "/" + repo, branch=branch or None, query=q, token=token(r))
 
 
@@ -646,19 +1337,21 @@ def list_saved(r: Request):
 
 @router.post("/api/saved")
 def mark(r: Request, issue: dict):
-    check_origin(r)
+    verify_csrf(r)
+    owner = user(r)
     if not all(k in issue for k in ("id", "repo", "number", "title", "url")):
         raise HTTPException(400, "Invalid issue")
     safe_repo(issue["repo"])
-    return save(user(r), issue)
+    return save(owner, issue)
 
 
 @router.delete("/api/saved/{issue_id}")
 def unmark(r: Request, issue_id: str):
-    check_origin(r)
+    verify_csrf(r)
+    owner = user(r)
     if not issue_id or len(issue_id) > 64:
         raise HTTPException(400, "Invalid issue id")
-    return remove_saved(user(r), issue_id)
+    return remove_saved(owner, issue_id)
 
 
 class StageUpdate(BaseModel):
@@ -667,12 +1360,13 @@ class StageUpdate(BaseModel):
 
 @router.patch("/api/saved/{issue_id}/stage")
 def set_saved_stage(r: Request, issue_id: str, payload: StageUpdate):
-    check_origin(r)
+    verify_csrf(r)
+    owner = user(r)
     if not issue_id or len(issue_id) > 64:
         raise HTTPException(400, "Invalid issue id")
     if payload.stage not in PIPELINE_STAGES:
         raise HTTPException(400, "Invalid pipeline stage")
-    updated = update_saved_stage(user(r), issue_id, payload.stage)
+    updated = update_saved_stage(owner, issue_id, payload.stage)
     if not updated:
         raise HTTPException(404, "Saved issue not found")
     return updated
@@ -688,7 +1382,8 @@ class PlanRequest(BaseModel):
 
 @router.post("/api/plan")
 async def plan(r: Request, p: PlanRequest):
-    check_origin(r)
+    verify_csrf(r)
+    require_session(r)
     if not p.policy_reviewed:
         raise HTTPException(400, "Review repository policy and duplicate risks before assisted planning")
     repo_full = safe_repo(p.repo)
@@ -746,7 +1441,8 @@ def load_saved_plan(r: Request, owner: str, repo: str, number: int):
 
 @router.post("/api/plans/{owner}/{repo}/{number}")
 def store_saved_plan(r: Request, owner: str, repo: str, number: int, payload: SavedPlanPayload):
-    check_origin(r)
+    verify_csrf(r)
+    owner_key = user(r)
     full_repo = safe_repo(owner + "/" + repo)
     if number < 1:
         raise HTTPException(400, "Invalid issue number")
@@ -754,7 +1450,7 @@ def store_saved_plan(r: Request, owner: str, repo: str, number: int, payload: Sa
         raise HTTPException(400, "Invalid pipeline stage")
     for p_item in payload.target_paths:
         safe_file_path(p_item)
-    return save_plan(user(r), full_repo, number, payload.model_dump())
+    return save_plan(owner_key, full_repo, number, payload.model_dump())
 
 
 def _summarize_pr_items(raw_items):
@@ -783,10 +1479,10 @@ def _summarize_pr_items(raw_items):
 
 @router.get("/api/contributions")
 async def contributions(r: Request):
-    sess = _active_session(r)
-    gh_info = sess.get("github") if sess else None
-    if not sess or not gh_info:
-        return {"connected": False, "google_authenticated": bool(sess), "items": []}
+    sess = require_session(r)
+    gh_info = sess.get("github")
+    if not gh_info:
+        return {"connected": False, "google_authenticated": bool(sess.get("google_linked")), "items": []}
     result = await gh(
         "/search/issues",
         gh_info["token"],
@@ -799,13 +1495,11 @@ async def contributions(r: Request):
 
 @router.get("/api/github/overview")
 async def github_overview(r: Request):
-    sess = _active_session(r)
-    if not sess:
-        raise HTTPException(401, "Sign in with Google to view your authenticated GitHub overview.")
+    sess = require_session(r)
     gh_info = sess.get("github")
     if not gh_info:
         return {
-            "google_authenticated": True,
+            "google_authenticated": bool(sess.get("google_linked")),
             "github_connected": False,
             "profile": None,
             "repos": [],
@@ -914,6 +1608,7 @@ async def github_overview(r: Request):
 
 @router.get("/api/contributions/public")
 async def public_contributions(r: Request, username: str):
+    require_session(r)
     clean_user = safe_owner(username.strip())
     try:
         result = await gh(
@@ -945,6 +1640,7 @@ async def public_contributions(r: Request, username: str):
 
 @router.get("/api/reviews/{owner}/{repo}/{number}")
 async def reviews(r: Request, owner: str, repo: str, number: int):
+    require_session(r)
     repo_full = safe_repo(owner + "/" + repo)
     if number < 1:
         raise HTTPException(400, "Invalid pull request number")
@@ -1020,6 +1716,12 @@ class Readiness(BaseModel):
 
 
 @router.post("/api/readiness")
+def readiness_endpoint(r: Request, x: Readiness):
+    verify_csrf(r)
+    require_session(r)
+    return readiness(x)
+
+
 def readiness(x: Readiness):
     weights = {
         "policy": 20,
@@ -1059,7 +1761,8 @@ class CompareUrlRequest(BaseModel):
 
 @router.post("/api/compare-url")
 def build_compare_url(r: Request, req: CompareUrlRequest):
-    check_origin(r)
+    verify_csrf(r)
+    require_session(r)
     repo = safe_repo(req.repo)
     repo_owner = repo.split("/")[0]
     default_branch = safe_branch(req.default_branch)
@@ -1106,14 +1809,16 @@ def create_app(
 ) -> FastAPI:
     """Create a FastAPI application wired with persistent local or configured session signing."""
     is_secure = SECURE if secure is None else secure
-    app_instance = FastAPI(title="OpenSource Radar", version="0.2.0")
+    resolved_secret = resolve_session_secret(
+        key_path=session_key_path,
+        secure=is_secure,
+        configured_secret=configured_secret,
+    )
+    app_instance = FastAPI(title="OpenSource Radar", version="0.5.0")
+    app_instance.state.token_cipher = build_token_cipher(resolved_secret)
     app_instance.add_middleware(
         SessionMiddleware,
-        secret_key=resolve_session_secret(
-            key_path=session_key_path,
-            secure=is_secure,
-            configured_secret=configured_secret,
-        ),
+        secret_key=resolved_secret,
         max_age=SESSION_TTL_SECONDS,
         https_only=is_secure,
         same_site="none" if CROSS_SITE else "lax",
@@ -1123,7 +1828,7 @@ def create_app(
         allow_origins=ALLOWED_ORIGINS,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Content-Type"],
+        allow_headers=["Content-Type", "X-CSRF-Token"],
     )
     app_instance.include_router(router)
     return app_instance

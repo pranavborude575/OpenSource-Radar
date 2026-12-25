@@ -34,6 +34,52 @@ from gsoc import ORGS, membership
 from main import Readiness, app, create_app, readiness, resolve_session_secret
 
 
+@pytest.fixture(autouse=True)
+def _isolate_radar_test_env(tmp_path, monkeypatch):
+    for var in (
+        "SUPABASE_URL",
+        "SUPABASE_SERVICE_ROLE_KEY",
+        "SUPABASE_SECRET_KEY",
+        "EMAIL_PROVIDER",
+        "RESEND_API_KEY",
+        "RESEND_FROM",
+        "SMTP_HOST",
+        "SMTP_FROM",
+        "SMTP_USER",
+        "SMTP_PASSWORD",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(store, "DB", tmp_path / "isolated_test_radar.db")
+    main.oauth_transactions.clear()
+    main.auth_limiter.clear()
+    clear_cache()
+
+
+def _with_csrf(client: TestClient) -> str:
+    csrf = client.get("/api/me").json()["csrf_token"]
+    client.headers.update({"X-CSRF-Token": csrf})
+    return csrf
+
+
+def _make_authenticated_client(
+    app_instance=None,
+    email: str = "tester@example.com",
+    full_name: str = "Test Contributor",
+    password: str = "StrongPass9!",
+) -> TestClient:
+    cl = TestClient(app_instance or app)
+    existing = store.get_user_by_email(email)
+    if not existing:
+        pw_hash = main.PASSWORD_HASHER.hash(password)
+        u = store.create_email_user(full_name, email, pw_hash)
+        store.mark_user_email_verified(u["id"])
+    _with_csrf(cl)
+    res = cl.post("/api/auth/login", json={"email": email, "password": password})
+    assert res.status_code == 200, res.text
+    _with_csrf(cl)
+    return cl
+
+
 def test_score_penalizes_assigned():
     x = {"labels": [{"name": "help wanted"}], "body": "report", "assignees": []}
     assert score(x) > score(dict(x, assignees=[{"login": "a"}]))
@@ -74,7 +120,7 @@ def test_readiness_never_ready_without_checks():
 
 def test_catalog_has_all_8_types_and_no_2027_orgs():
     assert len(TYPES) == 8
-    client = TestClient(app)
+    client = _make_authenticated_client()
     res = client.get("/api/catalog")
     assert res.status_code == 200
     data = res.json()
@@ -86,7 +132,7 @@ def test_catalog_has_all_8_types_and_no_2027_orgs():
 
 
 def test_discover_gsoc_2027_returns_empty_and_disclaimer():
-    client = TestClient(app)
+    client = _make_authenticated_client()
     res = client.get("/api/discover", params={"mode": "gsoc", "year": 2027})
     assert res.status_code == 200
     data = res.json()
@@ -96,7 +142,7 @@ def test_discover_gsoc_2027_returns_empty_and_disclaimer():
 
 
 def test_discover_validates_filters():
-    client = TestClient(app)
+    client = _make_authenticated_client()
     assert client.get("/api/discover", params={"kind": "InvalidType"}).status_code == 400
     assert client.get("/api/discover", params={"language": "Brainfuck"}).status_code == 400
     assert client.get("/api/discover", params={"difficulty": "Impossible"}).status_code == 400
@@ -219,9 +265,10 @@ def test_analyze_handles_none_fields_and_search_429_fallback(monkeypatch):
 def test_store_saved_and_plans_sqlite(tmp_path, monkeypatch):
     monkeypatch.delenv("SUPABASE_URL", raising=False)
     monkeypatch.delenv("SUPABASE_SERVICE_ROLE_KEY", raising=False)
+    monkeypatch.delenv("SUPABASE_SECRET_KEY", raising=False)
     monkeypatch.setattr(store, "DB", tmp_path / "test_radar.db")
 
-    client = TestClient(app)
+    client = _make_authenticated_client()
     issue = {
         "id": 999,
         "repo": "django/django",
@@ -259,7 +306,7 @@ def test_store_saved_and_plans_sqlite(tmp_path, monkeypatch):
 
 
 def test_plan_safety_gates_and_checklist_fallback(monkeypatch):
-    client = TestClient(app)
+    client = _make_authenticated_client()
     # Missing policy_reviewed -> 400
     assert (
         client.post("/api/plan", json={"repo": "django/django", "number": 1, "policy_reviewed": False}).status_code
@@ -321,7 +368,7 @@ def test_agent_gemini_error_falls_back_cleanly(monkeypatch):
 
 
 def test_compare_url_requires_readiness_and_explicit_approval():
-    client = TestClient(app)
+    client = _make_authenticated_client()
     base_payload = {
         "repo": "django/django",
         "default_branch": "main",
@@ -407,7 +454,7 @@ def test_reviews_endpoint_includes_reviews_and_comments(monkeypatch):
         raise AssertionError(f"Unexpected path: {path}")
 
     monkeypatch.setattr(main, "gh", fake_gh)
-    client = TestClient(app)
+    client = _make_authenticated_client()
     res = client.get("/api/reviews/wagtail/wagtail/10")
     assert res.status_code == 200
     data = res.json()
@@ -455,7 +502,7 @@ def test_files_endpoint_filters_blobs(monkeypatch):
         raise AssertionError(f"Unexpected path: {path}")
 
     monkeypatch.setattr(github_api, "gh", fake_gh)
-    client = TestClient(app)
+    client = _make_authenticated_client()
     res = client.get("/api/files/django/django", params={"q": "query"})
     assert res.status_code == 200
     assert res.json()["files"] == ["django/db/models/query.py"]
@@ -509,7 +556,7 @@ def test_public_contributions_lookup_without_impersonation(monkeypatch):
         }
 
     monkeypatch.setattr(main, "gh", fake_gh)
-    client = TestClient(app)
+    client = _make_authenticated_client()
 
     res = client.get("/api/contributions/public", params={"username": "octocat"})
     assert res.status_code == 200
@@ -758,7 +805,7 @@ def test_grounded_plan_and_unexecuted_draft_patch(monkeypatch):
     monkeypatch.setattr(main, "gh", fake_gh)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
 
-    client = TestClient(app)
+    client = _make_authenticated_client()
     bad = client.post(
         "/api/plan",
         json={"repo": "django/django", "number": 1, "paths": ["../bad.py"], "policy_reviewed": True},
@@ -819,6 +866,7 @@ def test_grounded_plan_and_unexecuted_draft_patch(monkeypatch):
 def test_saved_pipeline_stage_and_readiness_evidence_persistence(tmp_path, monkeypatch):
     monkeypatch.delenv("SUPABASE_URL", raising=False)
     monkeypatch.delenv("SUPABASE_SERVICE_ROLE_KEY", raising=False)
+    monkeypatch.delenv("SUPABASE_SECRET_KEY", raising=False)
     db_file = tmp_path / "test_v2_radar.db"
     monkeypatch.setattr(store, "DB", db_file)
 
@@ -836,7 +884,7 @@ def test_saved_pipeline_stage_and_readiness_evidence_persistence(tmp_path, monke
     assert legacy_loaded[0]["stage"] == "discovered"
     assert legacy_loaded[0]["saved_at"]
 
-    client = TestClient(app)
+    client = _make_authenticated_client()
     issue = {
         "id": 888,
         "repo": "wagtail/wagtail",
@@ -896,6 +944,7 @@ def test_local_session_key_persists_guest_across_restarts(tmp_path, monkeypatch)
     monkeypatch.delenv("SESSION_SECRET", raising=False)
     monkeypatch.delenv("SUPABASE_URL", raising=False)
     monkeypatch.delenv("SUPABASE_SERVICE_ROLE_KEY", raising=False)
+    monkeypatch.delenv("SUPABASE_SECRET_KEY", raising=False)
     monkeypatch.setattr(store, "DB", tmp_path / "restart_radar.db")
 
     key_file = tmp_path / ".radar-session-key"
@@ -904,7 +953,7 @@ def test_local_session_key_persists_guest_across_restarts(tmp_path, monkeypatch)
     first_key = key_file.read_text(encoding="utf-8").strip()
     assert len(first_key) == 64
 
-    client1 = TestClient(app1)
+    client1 = _make_authenticated_client(app1, email="persist@example.com")
     issue = {
         "id": 1001,
         "repo": "django/django",
@@ -922,25 +971,35 @@ def test_local_session_key_persists_guest_across_restarts(tmp_path, monkeypatch)
         == 200
     )
 
-    # Simulate an active OAuth token in server memory before restart
-    main.sessions["sid-live"] = {"token": "gho_secret_token", "login": "alice", "avatar": ""}
     saved_cookie = client1.cookies.get("session")
     assert saved_cookie
 
-    # Simulated backend restart: empty in-memory sessions and new FastAPI/SessionMiddleware app
-    main.sessions.clear()
+    # Simulated backend restart: new FastAPI/SessionMiddleware app reusing same signing key & SQLite DB
     app2 = create_app(session_key_path=key_file, secure=False)
     assert key_file.read_text(encoding="utf-8").strip() == first_key
 
-    client2 = TestClient(app2)
-    client2.cookies.set("session", saved_cookie)
-    saved_after = client2.get("/api/saved").json()
+    # Existing cookie survives backend restart seamlessly because server session is persisted in SQLite
+    client_persisted = TestClient(app2)
+    client_persisted.cookies.set("session", saved_cookie)
+    assert client_persisted.get("/api/me").json()["authenticated"] is True
+    saved_after = client_persisted.get("/api/saved").json()
     assert len(saved_after) == 1
     assert saved_after[0]["id"] == 1001
     assert saved_after[0]["stage"] == "planned"
-    assert client2.get("/api/plans/django/django/1001").json()["plan"]["plan_text"] == "Keep me"
-    # OAuth tokens are strictly in-memory and never persisted across restart
-    assert client2.get("/api/me").json()["connected"] is False
+    assert client_persisted.get("/api/plans/django/django/1001").json()["plan"]["plan_text"] == "Keep me"
+    assert client_persisted.get("/api/me").json()["connected"] is False
+
+    # Revoking session invalidates the cookie with explicit X-Radar-Auth-Error: session_expired
+    _with_csrf(client_persisted)
+    assert client_persisted.post("/api/auth/logout").status_code == 200
+    assert client_persisted.get("/api/me").json()["authenticated"] is False
+    expired_resp = client_persisted.get("/api/saved")
+    assert expired_resp.status_code == 401
+    assert expired_resp.headers.get("x-radar-auth-error") == "session_expired"
+
+    # Re-authenticating against persisted SQLite account restores saved issues, pipeline stage, and plans cleanly
+    client2 = _make_authenticated_client(app2, email="persist@example.com")
+    assert len(client2.get("/api/saved").json()) == 1
 
 
 def test_session_secret_precedence_and_https_requirement(tmp_path, monkeypatch):
@@ -982,38 +1041,39 @@ def test_guest_isolation_across_sessions(tmp_path, monkeypatch):
     monkeypatch.delenv("SESSION_SECRET", raising=False)
     monkeypatch.delenv("SUPABASE_URL", raising=False)
     monkeypatch.delenv("SUPABASE_SERVICE_ROLE_KEY", raising=False)
+    monkeypatch.delenv("SUPABASE_SECRET_KEY", raising=False)
     monkeypatch.setattr(store, "DB", tmp_path / "iso_radar.db")
 
     test_app = create_app(session_key_path=tmp_path / ".radar-session-key", secure=False)
-    guest_a = TestClient(test_app)
-    guest_b = TestClient(test_app)
+    user_a = _make_authenticated_client(test_app, email="alpha@example.com")
+    user_b = _make_authenticated_client(test_app, email="beta@example.com")
 
     issue = {
         "id": 2002,
         "repo": "wagtail/wagtail",
         "number": 2002,
-        "title": "Guest A only",
+        "title": "User A only",
         "url": "https://github.com/wagtail/wagtail/issues/2002",
     }
-    assert guest_a.post("/api/saved", json=issue).status_code == 200
+    assert user_a.post("/api/saved", json=issue).status_code == 200
     assert (
-        guest_a.post(
+        user_a.post(
             "/api/plans/wagtail/wagtail/2002",
-            json={"mode": "manual", "plan_text": "Private guest A plan"},
+            json={"mode": "manual", "plan_text": "Private user A plan"},
         ).status_code
         == 200
     )
 
-    assert guest_b.get("/api/saved").json() == []
-    assert guest_b.get("/api/plans/wagtail/wagtail/2002").json()["found"] is False
-    assert guest_b.patch("/api/saved/2002/stage", json={"stage": "ready"}).status_code == 404
-    assert guest_b.delete("/api/saved/2002").json()["deleted"] is False
+    assert user_b.get("/api/saved").json() == []
+    assert user_b.get("/api/plans/wagtail/wagtail/2002").json()["found"] is False
+    assert user_b.patch("/api/saved/2002/stage", json={"stage": "ready"}).status_code == 404
+    assert user_b.delete("/api/saved/2002").json()["deleted"] is False
 
-    # Tampered cookie must not expose Guest A's data
-    guest_tampered = TestClient(test_app)
-    guest_tampered.cookies.set("session", "forged.invalid.signature")
-    assert guest_tampered.get("/api/saved").json() == []
-    assert len(guest_a.get("/api/saved").json()) == 1
+    # Tampered/unauthenticated cookie must get 401 and never expose User A's data
+    tampered = TestClient(test_app)
+    tampered.cookies.set("session", "forged.invalid.signature")
+    assert tampered.get("/api/saved").status_code == 401
+    assert len(user_a.get("/api/saved").json()) == 1
 
 
 def test_gitignore_excludes_local_session_key():
@@ -1033,17 +1093,18 @@ def _make_mock_http_response(status_code: int, payload: dict):
 
 
 def test_google_oidc_login_callback_pkce_nonce_and_session_rotation(tmp_path, monkeypatch):
-    main.sessions.clear()
     monkeypatch.setenv("GOOGLE_CLIENT_ID", "google-client-123")
     monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "google-secret-xyz")
     monkeypatch.delenv("SUPABASE_URL", raising=False)
     monkeypatch.delenv("SUPABASE_SERVICE_ROLE_KEY", raising=False)
+    monkeypatch.delenv("SUPABASE_SECRET_KEY", raising=False)
     monkeypatch.setattr(store, "DB", tmp_path / "oidc_radar.db")
 
     app_oidc = create_app(session_key_path=tmp_path / ".radar-session-key", secure=False)
     client = TestClient(app_oidc)
+    _with_csrf(client)
 
-    # Guest saves an item first — must NEVER be merged into Google account
+    # Unauthenticated client cannot access protected /api/saved -> 401
     assert (
         client.post(
             "/api/saved",
@@ -1051,11 +1112,11 @@ def test_google_oidc_login_callback_pkce_nonce_and_session_rotation(tmp_path, mo
                 "id": 3001,
                 "repo": "django/django",
                 "number": 3001,
-                "title": "Guest pre-login issue",
+                "title": "Blocked unauth issue",
                 "url": "https://github.com/django/django/issues/3001",
             },
         ).status_code
-        == 200
+        == 401
     )
 
     auth_res = client.get("/api/auth/google", follow_redirects=False)
@@ -1119,7 +1180,7 @@ def test_google_oidc_login_callback_pkce_nonce_and_session_rotation(tmp_path, mo
     assert me_data["authenticated"] is True
     assert me_data["sub"] == "google-sub-999"
     assert me_data["github_connected"] is False
-    assert "token" not in str(me_data).lower()
+    assert "token" not in str({k: v for k, v in me_data.items() if k != "csrf_token"}).lower()
 
     # Identity is keyed by google:<sub> and did NOT inherit or merge guest's saved item #3001
     assert client.get("/api/saved").json() == []
@@ -1132,13 +1193,14 @@ def test_google_oidc_login_callback_pkce_nonce_and_session_rotation(tmp_path, mo
     )
     assert replay.status_code == 400
 
-    # Logout destroys session cleanly
+    # Logout destroys session cleanly (with CSRF token)
+    _with_csrf(client)
     assert client.post("/api/auth/logout").status_code == 200
     assert client.get("/api/me").json()["authenticated"] is False
+    assert client.get("/api/saved").status_code == 401
 
 
 def test_google_oidc_rejects_bad_state_nonce_issuer_and_expired_session(tmp_path, monkeypatch):
-    main.sessions.clear()
     monkeypatch.setenv("GOOGLE_CLIENT_ID", "google-client-123")
     monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "google-secret-xyz")
     app_oidc = create_app(session_key_path=tmp_path / ".radar-session-key", secure=False)
@@ -1198,16 +1260,8 @@ def test_google_oidc_rejects_bad_state_nonce_issuer_and_expired_session(tmp_path
     )
     assert client.get("/api/auth/google/callback", params={"code": "c", "state": state2}).status_code == 401
 
-    # Expired server session -> authenticated False and blocks protected routes
-    main.sessions["expired-sid"] = {
-        "provider": "google",
-        "sub": "sub-exp",
-        "owner": "google:sub-exp",
-        "expires_at": 100.0,
-        "github": {"token": "gh_tok", "login": "alice"},
-    }
+    # Expired server session -> authenticated False and blocks protected routes with session_expired header
     client_exp = TestClient(app_oidc)
-    # Inject valid signed cookie pointing to expired-sid by logging in or checking _active_session via helper
     loc3 = client_exp.get("/api/auth/google", follow_redirects=False).headers["location"]
     qs3 = parse_qs(urlparse(loc3).query)
     monkeypatch.setattr(
@@ -1222,15 +1276,16 @@ def test_google_oidc_rejects_bad_state_nonce_issuer_and_expired_session(tmp_path
     )
     client_exp.get("/api/auth/google/callback", params={"code": "c", "state": qs3["state"][0]}, follow_redirects=False)
     assert client_exp.get("/api/me").json()["authenticated"] is True
-    # Force session expiration
-    for k in list(main.sessions):
-        main.sessions[k]["expires_at"] = 1.0
+    # Force session expiration in persisted store
+    with store.conn() as c:
+        c.execute("update sessions set expires_at=1.0")
     assert client_exp.get("/api/me").json()["authenticated"] is False
-    assert client_exp.get("/api/github/overview").status_code == 401
+    exp_ov = client_exp.get("/api/github/overview")
+    assert exp_ov.status_code == 401
+    assert exp_ov.headers.get("x-radar-auth-error") == "session_expired"
 
 
 def test_github_link_requires_google_minimal_scope_and_account_isolation(tmp_path, monkeypatch):
-    main.sessions.clear()
     clear_cache()
     monkeypatch.setenv("GOOGLE_CLIENT_ID", "g-cid")
     monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "g-sec")
@@ -1238,16 +1293,18 @@ def test_github_link_requires_google_minimal_scope_and_account_isolation(tmp_pat
     monkeypatch.setenv("GITHUB_CLIENT_SECRET", "gh-sec")
     monkeypatch.delenv("SUPABASE_URL", raising=False)
     monkeypatch.delenv("SUPABASE_SERVICE_ROLE_KEY", raising=False)
+    monkeypatch.delenv("SUPABASE_SECRET_KEY", raising=False)
     monkeypatch.setattr(store, "DB", tmp_path / "iso_v3.db")
 
     app_v3 = create_app(session_key_path=tmp_path / ".radar-session-key", secure=False)
     client_a = TestClient(app_v3)
     client_b = TestClient(app_v3)
-    guest = TestClient(app_v3)
+    unauth = TestClient(app_v3)
 
-    # Guest cannot start GitHub link
-    assert guest.get("/api/auth/github", follow_redirects=False).status_code == 401
-    assert guest.get("/api/github/overview").status_code == 401
+    # Unauthenticated caller cannot start GitHub link or access protected overview/saved APIs
+    assert unauth.get("/api/auth/github", follow_redirects=False).status_code == 401
+    assert unauth.get("/api/github/overview").status_code == 401
+    assert unauth.get("/api/saved").status_code == 401
 
     from urllib.parse import parse_qs, urlparse
 
@@ -1288,6 +1345,7 @@ def test_github_link_requires_google_minimal_scope_and_account_isolation(tmp_pat
     sign_in_google(client_b, "sub-beta")
 
     # Save item as User A — User B and Guest must NOT see it
+    _with_csrf(client_a)
     assert (
         client_a.post(
             "/api/saved",
@@ -1303,8 +1361,9 @@ def test_github_link_requires_google_minimal_scope_and_account_isolation(tmp_pat
     )
     assert len(client_a.get("/api/saved").json()) == 1
     assert client_b.get("/api/saved").json() == []
-    assert guest.get("/api/saved").json() == []
-    assert guest.patch("/api/saved/4001/stage", json={"stage": "ready"}).status_code == 404
+    assert unauth.get("/api/saved").status_code == 401
+    _with_csrf(unauth)
+    assert unauth.patch("/api/saved/4001/stage", json={"stage": "ready"}).status_code == 401
 
     # Link GitHub on User A — assert ONLY scope=read:user (never public_repo or repo!)
     gh_loc = client_a.get("/api/auth/github", follow_redirects=False).headers["location"]
@@ -1378,11 +1437,25 @@ def test_github_link_requires_google_minimal_scope_and_account_isolation(tmp_pat
     monkeypatch.setattr(main.httpx, "AsyncClient", FakeGithubAuthClient)
     monkeypatch.setattr(main, "gh", fake_gh)
 
-    old_sid = [k for k, v in main.sessions.items() if v["sub"] == "sub-alpha"][0]
+    with store.conn() as c:
+        old_hashes = [r[0] for r in c.execute("select sid_hash from sessions where revoked_at is null").fetchall()]
     cb = client_a.get("/api/auth/callback", params={"code": "gh-c", "state": gh_qs["state"][0]}, follow_redirects=False)
     assert cb.status_code in (302, 307)
-    # Session rotated on link
-    assert old_sid not in main.sessions
+    # Session rotated on link; old session revoked and token encrypted in DB
+    with store.conn() as c:
+        placeholders = ",".join("?" * len(old_hashes))
+        revoked_rows = c.execute(
+            f"select sid_hash, revoked_at from sessions where sid_hash in ({placeholders})",
+            old_hashes,
+        ).fetchall()
+        active_gh_rows = c.execute(
+            "select sid_hash, github_token_enc from sessions where revoked_at is null and github_connected=1"
+        ).fetchall()
+    assert any(r[1] is not None for r in revoked_rows)
+    assert len(active_gh_rows) == 1
+    assert active_gh_rows[0][0] not in old_hashes
+    assert active_gh_rows[0][1].startswith("v1:")
+    assert "gho_alpha_secret" not in active_gh_rows[0][1]
 
     ov_a = client_a.get("/api/github/overview")
     assert ov_a.status_code == 200
@@ -1399,6 +1472,7 @@ def test_github_link_requires_google_minimal_scope_and_account_isolation(tmp_pat
     assert ov_b["profile"] is None
 
     # Disconnect GitHub keeps Google session intact while clearing GitHub link
+    _with_csrf(client_a)
     disc = client_a.post("/api/auth/github/disconnect")
     assert disc.status_code == 200 and disc.json()["github_connected"] is False
     me_after_disc = client_a.get("/api/me").json()
@@ -1515,13 +1589,18 @@ def test_triage_eligibility_waiting_label_comments_and_agents_md(monkeypatch):
 def test_private_internal_unknown_repo_blocked_before_content_and_gemini(tmp_path, monkeypatch):
     """Fail closed on private/internal/unknown repos even when privileged tokens exist."""
     clear_cache()
-    main.sessions.clear()
     main.oauth_transactions.clear()
     monkeypatch.setenv("GITHUB_TOKEN", "ghp_mock_privileged_server_token")
     monkeypatch.setenv("GEMINI_API_KEY", "mock-gemini-key")
 
     app_sec = create_app(session_key_path=tmp_path / ".radar-session-key", secure=False)
-    guest_client = TestClient(app_sec)
+    unauth_client = TestClient(app_sec)
+    user_without_gh = _make_authenticated_client(app_sec, email="nogh@example.com")
+
+    # Unauthenticated caller is blocked with 401 on protected routes
+    assert unauth_client.get("/api/analyze/acme/mock-private/12").status_code == 401
+    assert unauth_client.get("/api/files/acme/mock-private").status_code == 401
+    assert unauth_client.get("/api/reviews/acme/mock-private/12").status_code == 401
 
     # Also test an authenticated Google user who linked a privileged GitHub token
     monkeypatch.setenv("GOOGLE_CLIENT_ID", "g-cid")
@@ -1553,6 +1632,7 @@ def test_private_internal_unknown_repo_blocked_before_content_and_gemini(tmp_pat
             "iss": "https://accounts.google.com",
             "aud": "g-cid",
             "sub": "other-user",
+            "email": "other@example.com",
             "nonce": g_qs["nonce"][0],
             "name": "Other User",
         },
@@ -1562,8 +1642,14 @@ def test_private_internal_unknown_repo_blocked_before_content_and_gemini(tmp_pat
         params={"code": "c", "state": g_qs["state"][0]},
         follow_redirects=False,
     )
-    sid_list = list(main.sessions.keys())
-    main.sessions[sid_list[0]]["github"] = {"token": "gho_mock_other_token", "login": "other"}
+    other_user = store.get_user_by_google_sub("other-user")
+    enc_other = main._encrypt_secret(app_sec.state.token_cipher, "gho_mock_other_token")
+    with store.conn() as c:
+        c.execute(
+            "update sessions set github_connected=1, github_data=?, github_token_enc=? where user_id=? and revoked_at is null",
+            (json.dumps({"login": "other"}), enc_other, other_user["id"]),
+        )
+    _with_csrf(auth_client)
 
     def forbid_gemini(*args, **kwargs):
         raise AssertionError("Gemini must NEVER be invoked for private/internal/unknown repos")
@@ -1589,7 +1675,7 @@ def test_private_internal_unknown_repo_blocked_before_content_and_gemini(tmp_pat
         monkeypatch.setattr(github_api, "gh", guarded_gh)
         monkeypatch.setattr(main, "gh", guarded_gh)
 
-        for cl in (guest_client, auth_client):
+        for cl in (user_without_gh, auth_client):
             calls.clear()
             r1 = cl.get("/api/analyze/acme/mock-private/12")
             r2 = cl.get("/api/files/acme/mock-private", params={"branch": "secret-main"})
@@ -1617,7 +1703,6 @@ def test_private_internal_unknown_repo_blocked_before_content_and_gemini(tmp_pat
 
 
 def test_rejects_broad_github_oauth_scope_and_filters_private_overview_repos(tmp_path, monkeypatch):
-    main.sessions.clear()
     main.oauth_transactions.clear()
     clear_cache()
     monkeypatch.setenv("GOOGLE_CLIENT_ID", "g-cid")
@@ -1738,7 +1823,6 @@ def test_oauth_transactions_server_side_replay_expired_cross_session_and_disconn
     import base64
     from urllib.parse import parse_qs, urlparse
 
-    main.sessions.clear()
     main.oauth_transactions.clear()
     monkeypatch.setenv("GOOGLE_CLIENT_ID", "g-cid")
     monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "g-sec")
@@ -1951,6 +2035,7 @@ def test_oauth_transactions_server_side_replay_expired_cross_session_and_disconn
             # Simulate concurrent POST /api/auth/logout while awaiting GitHub token exchange
             c_other = TestClient(app_tx)
             c_other.cookies.set("session", race_cookie)
+            _with_csrf(c_other)
             assert c_other.post("/api/auth/logout").status_code == 200
             return _make_mock_http_response(200, {"access_token": "gho_should_not_resurrect", "scope": "read:user"})
 
@@ -1962,7 +2047,13 @@ def test_oauth_transactions_server_side_replay_expired_cross_session_and_disconn
     )
     assert race_res.status_code == 401
     assert c_logout_race.get("/api/me").json()["authenticated"] is False
-    assert not any(v.get("sub") == "sub-logout-race" for v in main.sessions.values())
+    race_user = store.get_user_by_google_sub("sub-logout-race")
+    with store.conn() as c:
+        active_cnt = c.execute(
+            "select count(*) from sessions where user_id=? and revoked_at is null",
+            (race_user["id"],),
+        ).fetchone()[0]
+    assert active_cnt == 0
 
     # 5. Disconnect while linking (during network await) MUST NOT overwrite disconnect or resurrect stale SID
     c_disc_race = login_google("sub-disc-race")
@@ -1971,6 +2062,7 @@ def test_oauth_transactions_server_side_replay_expired_cross_session_and_disconn
     disc_cookie = c_disc_race.cookies.get("session")
     c_disc_other = TestClient(app_tx)
     c_disc_other.cookies.set("session", disc_cookie)
+    _with_csrf(c_disc_other)
 
     class FakeHttpDisconnectDuringAwait:
         def __init__(self, *args, **kwargs):
@@ -2004,3 +2096,649 @@ def test_oauth_transactions_server_side_replay_expired_cross_session_and_disconn
     for i in range(main.OAUTH_TX_MAX_ENTRIES + 25):
         TestClient(app_tx).get("/api/auth/google", follow_redirects=False)
     assert len(main.oauth_transactions) <= main.OAUTH_TX_MAX_ENTRIES
+
+
+def test_unauthenticated_cannot_access_protected_routes():
+    client = TestClient(app)
+    csrf = _with_csrf(client)
+    assert csrf
+
+    protected_gets = [
+        "/api/catalog",
+        "/api/discover",
+        "/api/analyze/django/django/1",
+        "/api/files/django/django",
+        "/api/saved",
+        "/api/plans/django/django/1",
+        "/api/contributions",
+        "/api/contributions/public?username=octocat",
+        "/api/github/overview",
+        "/api/reviews/django/django/1",
+    ]
+    for url in protected_gets:
+        assert client.get(url).status_code == 401, url
+
+    assert client.post("/api/saved", json={"id": 1, "repo": "a/b", "number": 1, "title": "x", "url": "https://github.com/a/b/issues/1"}).status_code == 401
+    assert client.delete("/api/saved/1").status_code == 401
+    assert client.patch("/api/saved/1/stage", json={"stage": "ready"}).status_code == 401
+    assert client.post("/api/plans/django/django/1", json={}).status_code == 401
+    assert client.post("/api/plan", json={"repo": "django/django", "number": 1, "policy_reviewed": True}).status_code == 401
+    assert client.post("/api/readiness", json={}).status_code == 401
+    assert client.post("/api/compare-url", json={"repo": "django/django", "fork_owner": "a", "branch": "b", "readiness": {}, "explicit_approval": True}).status_code == 401
+    assert client.post("/api/auth/github/disconnect").status_code == 401
+
+
+def test_registration_validation_argon2_email_verification_and_missing_smtp(monkeypatch):
+    client = TestClient(app)
+    csrf = _with_csrf(client)
+
+    # CSRF protection: missing token -> 403
+    client_no_csrf = TestClient(app)
+    assert client_no_csrf.post("/api/auth/login", json={"email": "a@b.com", "password": "x"}).status_code == 403
+
+    # Disallowed Origin -> 403
+    assert (
+        client.post(
+            "/api/auth/login",
+            json={"email": "a@b.com", "password": "x"},
+            headers={"X-CSRF-Token": csrf, "Origin": "https://evil.example"},
+        ).status_code
+        == 403
+    )
+
+    # Validation: bad email, mismatched password, weak password
+    assert client.post("/api/auth/register", json={"full_name": "Pranav", "email": "not-an-email", "password": "StrongPass9!", "confirm_password": "StrongPass9!"}).status_code == 400
+    assert client.post("/api/auth/register", json={"full_name": "Pranav", "email": "p@gmail.com", "password": "StrongPass9!", "confirm_password": "Different9!"}).status_code == 400
+    assert client.post("/api/auth/register", json={"full_name": "Pranav", "email": "p@gmail.com", "password": "weak", "confirm_password": "weak"}).status_code == 400
+
+    # Without email delivery configured: honest setup status, never auto-verified, never fake login, forgot-password returns 503
+    for evar in ("EMAIL_PROVIDER", "RESEND_API_KEY", "RESEND_FROM", "SMTP_HOST", "SMTP_FROM"):
+        monkeypatch.delenv(evar, raising=False)
+    reg_no_smtp = client.post(
+        "/api/auth/register",
+        json={
+            "full_name": "Alice Dev",
+            "email": "Alice@gmail.com",
+            "password": "StrongPassword9!",
+            "confirm_password": "StrongPassword9!",
+        },
+    )
+    assert reg_no_smtp.status_code == 200
+    reg_data = reg_no_smtp.json()
+    assert reg_data["email_sent"] is False
+    assert reg_data["email_delivery"] is False
+    assert "token" not in reg_data
+
+    # Password stored strictly as salted Argon2id hash (never plaintext)
+    rec = store.get_user_by_email("alice@gmail.com")
+    assert rec is not None
+    assert rec["password_hash"].startswith("$argon2id$")
+    assert "StrongPassword9!" not in rec["password_hash"]
+    assert rec["email_verified"] is False
+
+    # Unverified account cannot log in (403)
+    unver_login = client.post(
+        "/api/auth/login",
+        json={"email": "alice@gmail.com", "password": "StrongPassword9!"},
+    )
+    assert unver_login.status_code == 403
+
+    # Forgot password without SMTP returns honest 503 instead of simulating sent email
+    assert client.post("/api/auth/forgot-password", json={"email": "alice@gmail.com"}).status_code == 503
+
+    # Duplicate email registration is rejected (409)
+    assert (
+        client.post(
+            "/api/auth/register",
+            json={
+                "full_name": "Alice Clone",
+                "email": "ALICE@gmail.com",
+                "password": "AnotherPassword9!",
+                "confirm_password": "AnotherPassword9!",
+            },
+        ).status_code
+        == 409
+    )
+
+    # With SMTP configured (mocked delivery): resend -> capture verify_token -> verify -> login -> logout
+    sent_emails = []
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.com")
+    monkeypatch.setenv("SMTP_FROM", "noreply@example.com")
+    monkeypatch.setattr(main, "send_auth_email", lambda to, subj, body: sent_emails.append((to, subj, body)) or True)
+
+    res_resend = client.post("/api/auth/resend-verification", json={"email": "alice@gmail.com"})
+    assert res_resend.status_code == 200
+    assert len(sent_emails) == 1
+    from urllib.parse import parse_qs, urlparse
+
+    link_line = next(line for line in sent_emails[0][2].splitlines() if "verify_token=" in line)
+    verify_tok = parse_qs(urlparse(link_line).query)["verify_token"][0]
+
+    # Invalid token fails, valid single-use token succeeds once, replay fails
+    assert client.post("/api/auth/verify-email", json={"token": "invalid-tok"}).status_code == 400
+    assert client.post("/api/auth/verify-email", json={"token": verify_tok}).status_code == 200
+    assert client.post("/api/auth/verify-email", json={"token": verify_tok}).status_code == 400
+
+    # Wrong password rejected (401)
+    assert client.post("/api/auth/login", json={"email": "alice@gmail.com", "password": "WrongPassword9!"}).status_code == 401
+
+    # Valid verified login succeeds and unlocks protected endpoints
+    ok_login = client.post("/api/auth/login", json={"email": "alice@gmail.com", "password": "StrongPassword9!"})
+    assert ok_login.status_code == 200
+    assert client.get("/api/me").json()["authenticated"] is True
+    assert client.get("/api/saved").status_code == 200
+
+    # Logout locks protected routes again
+    _with_csrf(client)
+    assert client.post("/api/auth/logout").status_code == 200
+    assert client.get("/api/me").json()["authenticated"] is False
+    assert client.get("/api/saved").status_code == 401
+
+
+def test_password_reset_rate_limit_and_session_invalidation(monkeypatch):
+    sent_emails = []
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.com")
+    monkeypatch.setenv("SMTP_FROM", "noreply@example.com")
+    monkeypatch.setattr(main, "send_auth_email", lambda to, subj, body: sent_emails.append((to, subj, body)) or True)
+
+    cl = _make_authenticated_client(email="resetme@gmail.com", password="OldPassword9!")
+    # Open second active session that MUST be revoked upon password reset
+    cl2 = _make_authenticated_client(email="resetme@gmail.com", password="OldPassword9!")
+    assert cl2.get("/api/me").json()["authenticated"] is True
+
+    # Request reset
+    fp = cl.post("/api/auth/forgot-password", json={"email": "resetme@gmail.com"})
+    assert fp.status_code == 200
+    assert len(sent_emails) == 1
+    from urllib.parse import parse_qs, urlparse
+
+    reset_line = next(line for line in sent_emails[0][2].splitlines() if "reset_token=" in line)
+    reset_tok = parse_qs(urlparse(reset_line).query)["reset_token"][0]
+
+    # Reset with new password invalidates token reuse and revokes active sessions
+    _with_csrf(cl)
+    rst = cl.post(
+        "/api/auth/reset-password",
+        json={"token": reset_tok, "password": "NewPassword9!", "confirm_password": "NewPassword9!"},
+    )
+    assert rst.status_code == 200
+    # Replay same reset token -> 400
+    assert (
+        cl.post(
+            "/api/auth/reset-password",
+            json={"token": reset_tok, "password": "OtherPassword9!", "confirm_password": "OtherPassword9!"},
+        ).status_code
+        == 400
+    )
+    # Previously logged-in session cl2 was revoked
+    assert cl2.get("/api/me").json()["authenticated"] is False
+    assert cl2.get("/api/saved").status_code == 401
+
+    # Old password fails, new password succeeds
+    _with_csrf(cl)
+    assert cl.post("/api/auth/login", json={"email": "resetme@gmail.com", "password": "OldPassword9!"}).status_code == 401
+    assert cl.post("/api/auth/login", json={"email": "resetme@gmail.com", "password": "NewPassword9!"}).status_code == 200
+
+    # Rate limiter blocks brute-force login attempts with 429 (limit=10 per email/window, 11th blocked)
+    for _ in range(10):
+        res = cl.post("/api/auth/login", json={"email": "brute@gmail.com", "password": "WrongPassword9!"})
+        assert res.status_code == 401
+    throttled = cl.post("/api/auth/login", json={"email": "brute@gmail.com", "password": "WrongPassword9!"})
+    assert throttled.status_code == 429
+    assert "Retry-After" in throttled.headers
+
+
+def test_preserve_v3_google_data_no_auto_email_merge_and_explicit_link(monkeypatch):
+    from urllib.parse import parse_qs, urlparse
+
+    # 1. Seed pre-V4 Google saved issue & plan stored under `google:legacy-sub-777`
+    v3_owner = "google:legacy-sub-777"
+    store.save(
+        v3_owner,
+        {
+            "id": 7701,
+            "repo": "django/django",
+            "number": 7701,
+            "title": "Preserved V3 Google issue",
+            "url": "https://github.com/django/django/issues/7701",
+            "stage": "testing",
+        },
+    )
+    store.save_plan(v3_owner, "django/django", 7701, {"mode": "manual", "stage": "testing", "plan_text": "Preserved plan"})
+
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "g-cid")
+    monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "g-sec")
+
+    class FakeGHttp:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, data=None, json=None, headers=None):
+            return _make_mock_http_response(200, {"id_token": "tok"})
+
+    monkeypatch.setattr(main.httpx, "AsyncClient", FakeGHttp)
+
+    cl_v3 = TestClient(app)
+    loc1 = cl_v3.get("/api/auth/google", follow_redirects=False).headers["location"]
+    qs1 = parse_qs(urlparse(loc1).query)
+    monkeypatch.setattr(
+        main.google_id_token,
+        "verify_oauth2_token",
+        lambda t, r, a: {
+            "iss": "https://accounts.google.com",
+            "aud": "g-cid",
+            "sub": "legacy-sub-777",
+            "nonce": qs1["nonce"][0],
+            "email": "v3owner@gmail.com",
+            "email_verified": True,
+            "name": "V3 Owner",
+        },
+    )
+    assert cl_v3.get("/api/auth/google/callback", params={"code": "c1", "state": qs1["state"][0]}, follow_redirects=False).status_code in (302, 307)
+    saved_v3 = cl_v3.get("/api/saved").json()
+    assert len(saved_v3) == 1 and saved_v3[0]["id"] == 7701
+    assert cl_v3.get("/api/plans/django/django/7701").json()["plan"]["plan_text"] == "Preserved plan"
+
+    # 2. Password account with email `sep@gmail.com` saves item #801; Google login with same email does NOT auto-merge
+    cl_pw = _make_authenticated_client(email="sep@gmail.com", password="StrongPassword9!")
+    assert (
+        cl_pw.post(
+            "/api/saved",
+            json={
+                "id": 801,
+                "repo": "wagtail/wagtail",
+                "number": 801,
+                "title": "Password user private item",
+                "url": "https://github.com/wagtail/wagtail/issues/801",
+            },
+        ).status_code
+        == 200
+    )
+
+    cl_attacker_google = TestClient(app)
+    loc2 = cl_attacker_google.get("/api/auth/google", follow_redirects=False).headers["location"]
+    qs2 = parse_qs(urlparse(loc2).query)
+    monkeypatch.setattr(
+        main.google_id_token,
+        "verify_oauth2_token",
+        lambda t, r, a: {
+            "iss": "https://accounts.google.com",
+            "aud": "g-cid",
+            "sub": "google-sep-999",
+            "nonce": qs2["nonce"][0],
+            "email": "sep@gmail.com",
+            "email_verified": True,
+            "name": "Sep",
+        },
+    )
+    auto_res = cl_attacker_google.get(
+        "/api/auth/google/callback",
+        params={"code": "c2", "state": qs2["state"][0]},
+        follow_redirects=False,
+    )
+    assert auto_res.status_code in (302, 307)
+    assert "auth_error=" in auto_res.headers["location"]
+    assert cl_attacker_google.get("/api/me").json()["authenticated"] is False
+    assert store.get_user_by_email("sep@gmail.com")["google_sub"] is None
+
+    # 3. Explicit verified link while signed into password account succeeds and keeps saved item #801
+    loc3 = cl_pw.get("/api/auth/google?intent=link", follow_redirects=False).headers["location"]
+    qs3 = parse_qs(urlparse(loc3).query)
+    monkeypatch.setattr(
+        main.google_id_token,
+        "verify_oauth2_token",
+        lambda t, r, a: {
+            "iss": "https://accounts.google.com",
+            "aud": "g-cid",
+            "sub": "google-sep-999",
+            "nonce": qs3["nonce"][0],
+            "email": "sep@gmail.com",
+            "email_verified": True,
+            "name": "Sep",
+        },
+    )
+    link_res = cl_pw.get(
+        "/api/auth/google/callback",
+        params={"code": "c3", "state": qs3["state"][0]},
+        follow_redirects=False,
+    )
+    assert link_res.status_code in (302, 307)
+    assert "auth_error" not in link_res.headers["location"]
+    assert cl_pw.get("/api/me").json()["google_linked"] is True
+    assert len(cl_pw.get("/api/saved").json()) == 1
+
+
+def test_persistent_session_survives_restart_with_encrypted_github_token_and_supabase_path(
+    tmp_path, monkeypatch
+):
+    """Server sessions survive restarts via SQLite/Supabase with hashed SIDs and encrypted GitHub tokens."""
+    from urllib.parse import parse_qs, urlparse
+
+    clear_cache()
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "g-cid")
+    monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "g-sec")
+    monkeypatch.setenv("GITHUB_CLIENT_ID", "gh-cid")
+    monkeypatch.setenv("GITHUB_CLIENT_SECRET", "gh-sec")
+    monkeypatch.setattr(store, "DB", tmp_path / "v5_persist_radar.db")
+    key_file = tmp_path / ".radar-session-key"
+
+    app1 = create_app(session_key_path=key_file, secure=False)
+    cl1 = TestClient(app1)
+
+    g_loc = cl1.get("/api/auth/google", follow_redirects=False).headers["location"]
+    g_qs = parse_qs(urlparse(g_loc).query)
+
+    class FakeOAuthHttp:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, data=None, json=None, headers=None):
+            if "googleapis.com" in url:
+                return _make_mock_http_response(200, {"id_token": "mock.g.jwt"})
+            return _make_mock_http_response(200, {"access_token": "gho_persist_secret_tok", "scope": "read:user"})
+
+    monkeypatch.setattr(main.httpx, "AsyncClient", FakeOAuthHttp)
+    monkeypatch.setattr(
+        main.google_id_token,
+        "verify_oauth2_token",
+        lambda t, r, a: {
+            "iss": "https://accounts.google.com",
+            "aud": "g-cid",
+            "sub": "sub-persist-v5",
+            "nonce": g_qs["nonce"][0],
+            "email": "persist-v5@gmail.com",
+            "email_verified": True,
+            "name": "Persist User",
+        },
+    )
+    assert cl1.get("/api/auth/google/callback", params={"code": "c1", "state": g_qs["state"][0]}, follow_redirects=False).status_code in (302, 307)
+
+    gh_loc = cl1.get("/api/auth/github", follow_redirects=False).headers["location"]
+    gh_qs = parse_qs(urlparse(gh_loc).query)
+
+    async def fake_gh(path, tok=None, **kwargs):
+        if path == "/user":
+            return {"login": "persist-gh", "name": "Persist GH", "avatar_url": "https://a.example/1.png", "html_url": "https://github.com/persist-gh", "public_repos": 1, "followers": 2}
+        if path in ("/user/repos", "/users/persist-gh/repos"):
+            return [{"id": 1, "full_name": "persist-gh/app", "name": "app", "html_url": "https://github.com/persist-gh/app", "private": False, "visibility": "public", "language": "Python", "stargazers_count": 3, "open_issues_count": 1, "updated_at": "2026-12-24T00:00:00Z"}]
+        if "/search/issues" in path:
+            return {"items": []}
+        raise AssertionError(f"Unexpected path: {path}")
+
+    monkeypatch.setattr(main, "gh", fake_gh)
+    assert cl1.get("/api/auth/callback", params={"code": "gh1", "state": gh_qs["state"][0]}, follow_redirects=False).status_code in (302, 307)
+    _with_csrf(cl1)
+    assert cl1.post("/api/saved", json={"id": 9901, "repo": "persist-gh/app", "number": 9901, "title": "Persisted item", "url": "https://github.com/persist-gh/app/issues/9901"}).status_code == 200
+
+    persisted_cookie = cl1.cookies.get("session")
+    assert persisted_cookie
+
+    # Verify DB stores only SHA-256 hashed sid and encrypted token (never plaintext sid or GitHub token)
+    with store.conn() as c:
+        rows = c.execute("select sid_hash, github_token_enc, github_data from sessions where revoked_at is null").fetchall()
+    assert len(rows) == 1
+    assert len(rows[0][0]) == 64
+    assert rows[0][1].startswith("v1:")
+    assert "gho_persist_secret_tok" not in rows[0][1]
+    assert "gho_persist_secret_tok" not in (rows[0][2] or "")
+
+    # Simulate complete backend process restart using a fresh FastAPI instance and persisted DB + key
+    app2 = create_app(session_key_path=key_file, secure=False)
+    cl2 = TestClient(app2)
+    cl2.cookies.set("session", persisted_cookie)
+    me2 = cl2.get("/api/me").json()
+    assert me2["authenticated"] is True
+    assert me2["github_connected"] is True
+    assert me2["github"]["login"] == "persist-gh"
+    assert len(cl2.get("/api/saved").json()) == 1
+
+    # Connected overview & PR search continue working immediately after restart using decrypted token
+    captured_tokens = []
+
+    async def fake_gh_after_restart(path, tok=None, **kwargs):
+        captured_tokens.append(tok)
+        return await fake_gh(path, tok=tok, **kwargs)
+
+    monkeypatch.setattr(main, "gh", fake_gh_after_restart)
+    ov2 = cl2.get("/api/github/overview")
+    assert ov2.status_code == 200 and ov2.json()["github_connected"] is True
+    assert "gho_persist_secret_tok" in captured_tokens
+
+    contrib = cl2.get("/api/contributions")
+    assert contrib.status_code == 200
+    assert contrib.json()["connected"] is True
+    assert contrib.json()["login"] == "persist-gh"
+    assert "items" in contrib.json()
+
+    # Different server secret fails closed on signature & cipher
+    app3 = create_app(configured_secret="completely-different-secret-value-123456", secure=False)
+    cl3 = TestClient(app3)
+    cl3.cookies.set("session", persisted_cookie)
+    assert cl3.get("/api/me").json()["authenticated"] is False
+    fail_resp = cl3.get("/api/github/overview")
+    assert fail_resp.status_code == 401
+    assert fail_resp.headers.get("x-radar-auth-error") == "session_expired"
+
+    # Supabase PostgREST persistence path (mocked _sup, no live network calls)
+    monkeypatch.setenv("SUPABASE_URL", "https://mock.supabase.co")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "mock-service-role")
+    sup_calls = []
+    fake_rows = {}
+
+    def fake_sup(table, method="GET", params=None, body=None, upsert=False):
+        sup_calls.append((table, method, params, body))
+        if table != "radar_sessions":
+            return []
+        if method == "POST":
+            fake_rows[body["sid_hash"]] = dict(body)
+            return [dict(body)]
+        if method == "GET":
+            key = (params or {}).get("sid_hash", "").replace("eq.", "")
+            rec = fake_rows.get(key)
+            return [dict(rec)] if rec else []
+        if method == "PATCH":
+            key = (params or {}).get("sid_hash", "").replace("eq.", "")
+            rec = fake_rows.get(key)
+            if rec and rec.get("revoked_at") is None:
+                rec.update(body or {})
+                return [dict(rec)]
+            return []
+        return []
+
+    monkeypatch.setattr(store, "_sup", fake_sup)
+    raw_sid, created_rec = store.create_server_session(
+        "uid-sup", "google:sub-sup", "google", 3600, github_data={"login": "supdev"}, github_token_enc="v1:encrypted-blob"
+    )
+    assert created_rec["sid_hash"] == store.hash_session_id(raw_sid)
+    assert raw_sid not in fake_rows
+    fetched = store.get_server_session(raw_sid)
+    assert fetched and fetched["github_token_enc"] == "v1:encrypted-blob"
+    assert store.revoke_server_session(raw_sid) is True
+    assert store.revoke_server_session(raw_sid) is False  # atomic: second revoke returns False
+    assert store.get_server_session(raw_sid) is None
+    assert any(c[0] == "radar_sessions" and c[1] == "POST" for c in sup_calls)
+
+
+def test_resend_email_provider_https_and_generic_error_responses(tmp_path, monkeypatch):
+    """Resend HTTPS API handles email delivery with prerequisite validation and constant non-enumerating errors."""
+    monkeypatch.setattr(store, "DB", tmp_path / "resend_radar.db")
+    monkeypatch.setenv("EMAIL_PROVIDER", "resend")
+    monkeypatch.delenv("RESEND_API_KEY", raising=False)
+    monkeypatch.delenv("RESEND_FROM", raising=False)
+    monkeypatch.delenv("SMTP_HOST", raising=False)
+    monkeypatch.delenv("SMTP_FROM", raising=False)
+
+    app_mail = create_app(session_key_path=tmp_path / ".radar-session-key", secure=False)
+    cl = TestClient(app_mail)
+    _with_csrf(cl)
+
+    # Incomplete Resend prerequisites report email_delivery=False cleanly
+    h_missing = cl.get("/api/health").json()
+    assert h_missing["email_delivery"] is False
+    assert h_missing["email_provider"] is None
+
+    # Complete Resend prerequisites
+    monkeypatch.setenv("RESEND_API_KEY", "re_mock_secret_123")
+    monkeypatch.setenv("RESEND_FROM", "OpenSource Radar <onboarding@resend.dev>")
+    h_ready = cl.get("/api/health").json()
+    assert h_ready["email_delivery"] is True
+    assert h_ready["email_provider"] == "resend"
+
+    sent_requests = []
+    should_fail = {"flag": False}
+
+    class FakeResendHttp:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, url, headers=None, json=None):
+            sent_requests.append({"url": url, "headers": headers, "json": json})
+            if should_fail["flag"]:
+                return _make_mock_http_response(500, {"message": "Upstream Resend error"})
+            return _make_mock_http_response(200, {"id": "email_123"})
+
+    monkeypatch.setattr(main.httpx, "Client", FakeResendHttp)
+
+    # 1. Successful registration via Resend HTTPS API sends token link
+    reg_ok = cl.post(
+        "/api/auth/register",
+        json={
+            "full_name": "Resend Alice",
+            "email": "alice@example.com",
+            "password": "StrongPassword9!",
+            "confirm_password": "StrongPassword9!",
+        },
+    )
+    assert reg_ok.status_code == 200
+    assert reg_ok.json()["email_sent"] is True
+    assert len(sent_requests) == 1
+    assert sent_requests[0]["url"] == "https://api.resend.com/emails"
+    assert sent_requests[0]["headers"]["Authorization"] == "Bearer re_mock_secret_123"
+    assert sent_requests[0]["json"]["from"] == "OpenSource Radar <onboarding@resend.dev>"
+    assert sent_requests[0]["json"]["to"] == ["alice@example.com"]
+
+    from urllib.parse import parse_qs, unquote, urlparse
+
+    body_text = sent_requests[0]["json"]["text"]
+    verify_url = [line for line in body_text.splitlines() if "verify_token=" in line][0].strip()
+    verify_tok = unquote(parse_qs(urlparse(verify_url).query)["verify_token"][0])
+
+    assert cl.post("/api/auth/verify-email", json={"token": verify_tok}).status_code == 200
+    assert cl.post("/api/auth/login", json={"email": "alice@example.com", "password": "StrongPassword9!"}).status_code == 200
+
+    # 2. Failed Resend delivery returns honest email_sent=False on register and generic identical 200 on forgot/resend
+    should_fail["flag"] = True
+    reg_fail = cl.post(
+        "/api/auth/register",
+        json={
+            "full_name": "Resend Bob",
+            "email": "bob@example.com",
+            "password": "StrongPassword9!",
+            "confirm_password": "StrongPassword9!",
+        },
+    )
+    assert reg_fail.status_code == 200
+    assert reg_fail.json()["email_sent"] is False
+    assert "re_mock_secret" not in reg_fail.text
+
+    fp_known = cl.post("/api/auth/forgot-password", json={"email": "alice@example.com"})
+    fp_unknown = cl.post("/api/auth/forgot-password", json={"email": "nobody@example.com"})
+    assert fp_known.status_code == 200 and fp_unknown.status_code == 200
+    assert fp_known.json() == fp_unknown.json()
+
+    rv_known = cl.post("/api/auth/resend-verification", json={"email": "bob@example.com"})
+    rv_unknown = cl.post("/api/auth/resend-verification", json={"email": "nobody@example.com"})
+    assert rv_known.status_code == 200 and rv_unknown.status_code == 200
+    assert rv_known.json() == rv_unknown.json()
+
+    # 3. Working Resend forgot-password + single-use reset revokes existing sessions
+    should_fail["flag"] = False
+    sent_requests.clear()
+    fp_ok = cl.post("/api/auth/forgot-password", json={"email": "alice@example.com"})
+    assert fp_ok.status_code == 200
+    assert len(sent_requests) == 1
+    reset_url = [line for line in sent_requests[0]["json"]["text"].splitlines() if "reset_token=" in line][0].strip()
+    reset_tok = unquote(parse_qs(urlparse(reset_url).query)["reset_token"][0])
+
+    assert (
+        cl.post(
+            "/api/auth/reset-password",
+            json={
+                "token": reset_tok,
+                "password": "NewStrongPassword9!",
+                "confirm_password": "NewStrongPassword9!",
+            },
+        ).status_code
+        == 200
+    )
+    # Prior logged-in session was revoked by password reset
+    expired_after_reset = cl.get("/api/saved")
+    assert expired_after_reset.status_code == 401
+    assert expired_after_reset.headers.get("x-radar-auth-error") == "session_expired"
+
+
+def test_supabase_secret_key_and_service_role_header_modes(monkeypatch):
+    """Support both legacy service_role JWTs and new opaque sb_secret_ keys safely in PostgREST headers."""
+    monkeypatch.setenv("SUPABASE_URL", "https://mock.supabase.co")
+    monkeypatch.delenv("SUPABASE_SERVICE_ROLE_KEY", raising=False)
+    monkeypatch.delenv("SUPABASE_SECRET_KEY", raising=False)
+    assert store.remote() is False
+
+    seen_headers = []
+
+    class FakeHttpClient:
+        def __init__(self, timeout=15, headers=None):
+            seen_headers.append(dict(headers or {}))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def request(self, method, url, params=None, json=None):
+            class Resp:
+                content = b"[]"
+
+                def raise_for_status(self):
+                    return None
+
+                def json(self):
+                    return []
+
+            return Resp()
+
+    monkeypatch.setattr(store.httpx, "Client", FakeHttpClient)
+
+    # 1. New Supabase secret key (`sb_secret_...`) -> sent via `apikey` only, NEVER as Authorization: Bearer
+    monkeypatch.setenv("SUPABASE_SECRET_KEY", "sb_secret_mock_opaque_key")
+    assert store.remote() is True
+    store._sup("radar_saved", "GET", params={"select": "id"})
+    assert seen_headers[-1]["apikey"] == "sb_secret_mock_opaque_key"
+    assert "Authorization" not in seen_headers[-1]
+
+    # 2. Legacy `service_role` JWT (`eyJ...`) -> sent via both `apikey` and `Authorization: Bearer`
+    monkeypatch.delenv("SUPABASE_SECRET_KEY", raising=False)
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "eyJ.mock.legacy.jwt")
+    assert store.remote() is True
+    store._sup("radar_saved", "GET", params={"select": "id"})
+    assert seen_headers[-1]["apikey"] == "eyJ.mock.legacy.jwt"
+    assert seen_headers[-1]["Authorization"] == "Bearer eyJ.mock.legacy.jwt"

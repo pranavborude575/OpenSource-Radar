@@ -232,6 +232,12 @@ async def gh(path, token=None, method="GET", client=None, nocache=False, **kwarg
                     "Revoke older broad authorization in GitHub Settings -> Applications -> Authorized OAuth Apps and retry with read:user.",
                 )
         if response.status_code >= 400:
+            if response.status_code == 401:
+                raise HTTPException(
+                    401,
+                    "GitHub authorization failed (401). Your GitHub token may have been revoked — reconnect GitHub in Settings.",
+                    headers={"X-Radar-Auth-Error": "github_token"},
+                )
             is_rate = response.status_code == 429 or (
                 response.status_code == 403
                 and (
@@ -241,7 +247,7 @@ async def gh(path, token=None, method="GET", client=None, nocache=False, **kwarg
             )
             status = 429 if response.status_code in (403, 429) else response.status_code
             detail = (
-                "GitHub API rate limit reached. Connect GitHub (after Google sign-in) or configure GITHUB_TOKEN in backend/.env for higher limits."
+                "GitHub API rate limit reached. Connect GitHub (or configure GITHUB_TOKEN in backend/.env) for higher limits."
                 if is_rate
                 else f"GitHub request failed: {response.status_code}. Check rate limits, visibility or permissions."
             )

@@ -1,32 +1,28 @@
 import { useEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
-  Award,
   Bookmark,
   BookmarkCheck,
-  Building2,
   CheckCircle2,
   ClipboardCheck,
   Copy,
   ExternalLink,
   FileCode2,
-  FileText,
   FolderSearch,
   GitCompare,
-  HelpCircle,
   Loader2,
   Save,
   Search,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
-  Wrench,
 } from 'lucide-react'
 import {
   ELIGIBILITY_META,
   PIPELINE_STAGES,
   api,
   formatRelativeDate,
+  getSimpleEligibilityLabel,
   parseRepoRef,
   validateRepoFilePath,
 } from '../api'
@@ -50,22 +46,22 @@ const EMPTY_READINESS = {
 }
 
 const CHECK_STATUS_LABEL = {
-  verified_clear: { text: 'Verified Clear', cls: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300' },
-  verified_found: { text: 'Verified Found', cls: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300' },
-  verified_present: { text: 'Verified Present', cls: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300' },
-  verified_checked: { text: 'Verified Checked', cls: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300' },
-  verified_listed_repo: { text: 'Listed GSoC Repo', cls: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300' },
-  org_only_unverified_project: { text: 'Org Namespace Only', cls: 'border-slate-600 bg-slate-800 text-slate-300' },
-  partial_search_limited: { text: 'Partial (Rate-Limited)', cls: 'border-amber-500/30 bg-amber-500/10 text-amber-200' },
-  partial_supplemental: { text: 'Supplemental Doc Only', cls: 'border-amber-500/30 bg-amber-500/10 text-amber-200' },
-  warning_mentions_ai: { text: 'Mentions AI Policy', cls: 'border-amber-500/30 bg-amber-500/10 text-amber-200' },
-  missing_not_found: { text: 'Missing', cls: 'border-amber-500/30 bg-amber-500/10 text-amber-200' },
-  missing_not_detected: { text: 'Missing', cls: 'border-amber-500/30 bg-amber-500/10 text-amber-200' },
-  not_checked: { text: 'Not Checked', cls: 'border-slate-700 bg-slate-900 text-slate-400' },
-  unverified: { text: 'Unverified', cls: 'border-slate-700 bg-slate-900 text-slate-400' },
-  risk_assigned: { text: 'Assigned Risk', cls: 'border-rose-500/30 bg-rose-500/10 text-rose-200' },
-  risk_found: { text: 'Duplicate Risk', cls: 'border-rose-500/30 bg-rose-500/10 text-rose-200' },
-  none: { text: 'N/A', cls: 'border-slate-800 bg-slate-950 text-slate-500' },
+  verified_clear: { text: 'Clear', cls: 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300' },
+  verified_found: { text: 'Found', cls: 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300' },
+  verified_present: { text: 'Present', cls: 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300' },
+  verified_checked: { text: 'Checked', cls: 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300' },
+  verified_listed_repo: { text: 'GSoC Project Repo', cls: 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300' },
+  org_only_unverified_project: { text: 'Org Repo Only', cls: 'border-slate-300 bg-slate-100 text-slate-700 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-300' },
+  partial_search_limited: { text: 'Partial (Rate-Limited)', cls: 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200' },
+  partial_supplemental: { text: 'Supplemental Doc', cls: 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200' },
+  warning_mentions_ai: { text: 'Mentions AI Policy', cls: 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200' },
+  missing_not_found: { text: 'Missing', cls: 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200' },
+  missing_not_detected: { text: 'Missing', cls: 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200' },
+  not_checked: { text: 'Not Checked', cls: 'border-slate-300 bg-slate-100 text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400' },
+  unverified: { text: 'Unverified', cls: 'border-slate-300 bg-slate-100 text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400' },
+  risk_assigned: { text: 'Assigned Risk', cls: 'border-rose-300 bg-rose-50 text-rose-800 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-200' },
+  risk_found: { text: 'Duplicate Risk', cls: 'border-rose-300 bg-rose-50 text-rose-800 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-200' },
+  none: { text: 'N/A', cls: 'border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-800 dark:bg-slate-950' },
 }
 
 function StatusPill({ status }) {
@@ -210,7 +206,7 @@ export default function WorkspaceView({
           if (reqId === analysisReqRef.current) setReadinessResult(r)
         }
       } catch {
-        // Non-fatal if saved plan lookup fails
+        // Non-fatal
       }
     } catch (err) {
       if (err?.name === 'AbortError' || reqId !== analysisReqRef.current) return
@@ -271,7 +267,7 @@ export default function WorkspaceView({
     setSelectedPaths((prev) => {
       if (prev.includes(check.path)) return prev.filter((x) => x !== check.path)
       if (prev.length >= 5) {
-        setPathError('Maximum of 5 context files can be selected.')
+        setPathError('You can select up to 5 target files.')
         return prev
       }
       return [...prev, check.path]
@@ -290,7 +286,7 @@ export default function WorkspaceView({
       return
     }
     if (selectedPaths.length >= 5) {
-      setPathError('Maximum of 5 context files can be selected.')
+      setPathError('You can select up to 5 target files.')
       return
     }
     setSaveMessage('')
@@ -342,24 +338,16 @@ export default function WorkspaceView({
       .map((s) => s.path)
 
     setPlanText(
-      `Manual Plan for ${analysis.repo}#${analysis.number}\n\n` +
-        `1. Policy Check: Verified ${analysis.guidelines?.path || 'README/repo policies'} and checked ${analysis.duplicate_prs?.length || 0} linked open PRs.\n` +
-        `2. Target Files:\n${(targetPaths.length ? targetPaths : ['<locate relevant module>']).map((p) => `   - ${p}`).join('\n')}\n` +
-        `3. Reproduction: Reproduce behavior locally on a fresh branch from '${analysis.default_branch}'.\n` +
-        `4. Regression Test: Add a failing test before changing implementation.\n` +
-        `5. Implementation: Apply minimal focused fix.\n` +
-        `6. Local Verification: Run project test suite and linter before diff review.`,
+      `Plan for ${analysis.repo}#${analysis.number}\n\n` +
+        `1. Review project docs (${analysis.guidelines?.path || 'README/CONTRIBUTING'}) and ${analysis.duplicate_prs?.length || 0} open PR(s).\n` +
+        `2. Focus files:\n${(targetPaths.length ? targetPaths : ['<locate relevant module>']).map((p) => `   - ${p}`).join('\n')}\n` +
+        `3. Create a fresh branch from '${analysis.default_branch}' and reproduce locally.\n` +
+        `4. Add a failing test, implement minimal fix, and verify tests/lint locally.`,
     )
     setTestPlan(
-      `1. Inspect ${analysis.guidelines?.path || 'project docs'} for exact test/lint commands.\n` +
-        `2. Candidate test files: ${testSuggestions.length ? testSuggestions.join(', ') : '<locate module test file>'}\n` +
-        `3. Verify failing test before change, passing test + clean lint after change.`,
-    )
-    setRiskNotes(
-      [
-        ...(analysis.warnings || []),
-        'Maintainer approval for proposed design is unverified until confirmed in the issue thread.',
-      ].join('\n'),
+      `1. Check ${analysis.guidelines?.path || 'project docs'} for test and lint commands.\n` +
+        `2. Suggested test files: ${testSuggestions.length ? testSuggestions.join(', ') : '<locate test file>'}\n` +
+        `3. Confirm tests pass before opening a pull request.`,
     )
     if (includeDraftPatch) {
       const p0 = targetPaths[0] || 'path/to/file'
@@ -392,10 +380,10 @@ export default function WorkspaceView({
         readiness_evidence: readinessEvidence,
       })
       setStageUpdatedAt(saved.stage_updated_at || saved.updated_at || new Date().toISOString())
-      setSaveMessage('Workspace plan, stage & checklist evidence saved.')
+      setSaveMessage('Workspace saved.')
       onPlanSaved?.()
     } catch (err) {
-      setPlanError(err.message || 'Failed to save workspace plan.')
+      setPlanError(err.message || 'Failed to save workspace.')
     }
   }
 
@@ -405,7 +393,7 @@ export default function WorkspaceView({
       const r = await api.readiness({ ...nextState, evidence: nextEvidence })
       if (reqId === readinessReqRef.current) setReadinessResult(r)
     } catch {
-      // Keep local UI responsive
+      // Non-fatal
     }
   }
 
@@ -479,1044 +467,636 @@ export default function WorkspaceView({
     setTimeout(() => setCopiedPatch(false), 1800)
   }
 
-  const eligibleForAssisted =
-    analysis &&
-    analysis.state === 'open' &&
-    !analysis.assigned &&
-    (!analysis.duplicate_prs || analysis.duplicate_prs.length === 0) &&
-    (analysis.primary_contributing_found ?? Boolean(analysis.guidelines))
-
   const isSaved = analysis ? savedIds.has(String(analysis.id)) : false
-  const suggestedFiles = analysis?.suggested_files || []
+  const eligStatus = analysis?.eligibility?.status || 'needs_review'
+  const eligMeta = ELIGIBILITY_META[eligStatus] || ELIGIBILITY_META.needs_review
+  const simpleEligibility = getSimpleEligibilityLabel(analysis?.eligibility)
+  const simpleSummary =
+    analysis?.eligibility?.reasons?.[0]?.summary ||
+    'Review the preparation steps and project rules below before writing code.'
 
   return (
     <div className="space-y-6">
-      <section className="rounded-2xl border border-slate-800 bg-slate-900/75 p-4 sm:p-5">
-        <form onSubmit={handleLookupSubmit} className="flex flex-wrap items-center gap-3">
-          <div className="flex-1 min-w-60">
-            <label htmlFor="issue-lookup" className="sr-only">
-              Analyze issue
-            </label>
-            <input
-              id="issue-lookup"
-              type="text"
-              value={lookupInput}
-              onChange={(e) => setLookupInput(e.target.value)}
-              placeholder="Analyze any public issue: owner/repo#123 or GitHub issue URL"
-              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
-            />
+      {/* Issue Loader */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900/80 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h1 className="text-lg font-bold text-slate-900 dark:text-white">Contribution Workspace</h1>
+            <p className="text-xs text-slate-600 dark:text-slate-400">
+              Load any public GitHub issue to see its eligibility score, preparation steps, and optional AI plan.
+            </p>
           </div>
+          {stageUpdatedAt && (
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+              Updated {formatRelativeDate(stageUpdatedAt)}
+            </span>
+          )}
+        </div>
+
+        <form onSubmit={handleLookupSubmit} className="flex flex-col gap-2.5 sm:flex-row">
+          <input
+            type="text"
+            value={lookupInput}
+            onChange={(e) => setLookupInput(e.target.value)}
+            placeholder="owner/repo#123 or https://github.com/owner/repo/issues/123"
+            className="flex-1 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+          />
           <button
             type="submit"
             disabled={analyzing}
-            className="inline-flex items-center gap-2 rounded-xl bg-cyan-500 px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-cyan-400 disabled:opacity-60"
+            className="inline-flex items-center justify-center gap-2 rounded-xl bg-cyan-600 px-4 py-2 text-sm font-semibold text-white hover:bg-cyan-700 disabled:opacity-60 dark:bg-cyan-500 dark:text-slate-950"
           >
             {analyzing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Search className="h-4 w-4" />}
             Analyze Issue
           </button>
         </form>
+
         {analysisError && (
-          <div role="alert" className="mt-3 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
+          <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-800 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-200">
             {analysisError}
           </div>
         )}
       </section>
 
-      {!analysis && !analyzing && (
-        <div className="rounded-2xl border border-slate-800 bg-slate-900/50 p-10 text-center">
-          <Wrench className="mx-auto h-8 w-8 text-cyan-400" />
-          <h2 className="mt-3 text-base font-semibold text-white">
-            Select or enter an issue to start analysis &amp; planning
-          </h2>
-          <p className="mt-1 text-xs text-slate-400">
-            Inspects duplicate PRs, guidelines, AI policy, file/test suggestions, grounded plans, readiness evidence, and human-approved GitHub Compare links.
-          </p>
-        </div>
-      )}
-
       {analyzing && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="flex items-center justify-center gap-3 rounded-2xl border border-slate-800 bg-slate-900/50 p-12 text-sm text-slate-300"
-        >
-          <Loader2 className="h-5 w-5 animate-spin text-cyan-400" />
-          Inspecting issue, timeline, open PRs, guidelines, and repository file tree...
+        <div className="flex items-center justify-center rounded-2xl border border-slate-200 bg-white py-14 text-sm text-slate-500 dark:border-slate-800 dark:bg-slate-900/60 gap-2">
+          <Loader2 className="h-5 w-5 animate-spin text-cyan-500" />
+          <span>Analyzing repository rules, duplicate PRs, and files...</span>
         </div>
       )}
 
-      {analysis && !analyzing && (
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-          {/* LEFT COLUMN: Issue Analysis */}
-          <div className="space-y-4 lg:col-span-6">
-            <article className="rounded-2xl border border-slate-800 bg-slate-900/75 p-5 space-y-4">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-mono text-xs font-semibold text-cyan-300">
-                      {analysis.repo}#{analysis.number}
-                    </span>
-                    <span
-                      className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
-                        analysis.state === 'open'
-                          ? 'bg-emerald-500/15 text-emerald-300'
-                          : 'bg-rose-500/15 text-rose-300'
-                      }`}
-                    >
-                      {analysis.state}
-                    </span>
-                    <span className="rounded-md border border-slate-700 bg-slate-950 px-2 py-0.5 text-[11px] font-semibold text-slate-200">
-                      Score {analysis.score}
-                    </span>
-                  </div>
-                  <h1 className="mt-2 text-lg font-semibold text-white">{analysis.title}</h1>
-                </div>
+      {!analyzing && !analysis && !analysisError && (
+        <div className="rounded-2xl border border-slate-200 bg-white p-10 text-center text-sm text-slate-500 dark:border-slate-800 dark:bg-slate-900/60 dark:text-slate-400">
+          Select an issue from Dashboard or Explore, or paste a GitHub issue link above.
+        </div>
+      )}
 
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onToggleSave({
-                        id: analysis.id,
-                        repo: analysis.repo,
-                        number: analysis.number,
-                        title: analysis.title,
-                        url: analysis.url,
-                        labels: analysis.labels,
-                        score: analysis.score,
-                        assigned: analysis.assigned,
-                        comments: analysis.comments_count,
-                        updated: analysis.updated,
-                        summary: (analysis.body || '').slice(0, 300),
-                        stage,
-                      })
-                    }
-                    className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium ${
-                      isSaved
-                        ? 'border-cyan-500/40 bg-cyan-500/15 text-cyan-200'
-                        : 'border-slate-700 bg-slate-950 text-slate-300'
-                    }`}
-                  >
-                    {isSaved ? <BookmarkCheck className="h-3.5 w-3.5" /> : <Bookmark className="h-3.5 w-3.5" />}
-                    {isSaved ? 'Saved' : 'Save'}
-                  </button>
-                  <a
-                    href={analysis.url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-300 hover:text-white"
-                  >
-                    GitHub <ExternalLink className="h-3 w-3" />
-                  </a>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap gap-3 text-xs text-slate-400">
-                <span>Branch: <code className="text-slate-200">{analysis.default_branch}</code></span>
-                {analysis.language && <span>Lang: {analysis.language}</span>}
-                {analysis.license && <span>License: {analysis.license}</span>}
-                <span>Assigned: {analysis.assigned ? 'Yes' : 'No'}</span>
-                {analysis.activity?.stale_days !== undefined && analysis.activity?.stale_days !== null && (
-                  <span>Updated {analysis.activity.stale_days}d ago</span>
-                )}
-              </div>
-
-              {/* Evidence-Backed Eligibility Card */}
-              {analysis.eligibility && (
-                <div
-                  className={`rounded-xl border p-3.5 space-y-2 ${
-                    (ELIGIBILITY_META[analysis.eligibility.status] || ELIGIBILITY_META.needs_review).cls
-                  }`}
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold">
-                    <span>Contribution Eligibility: {analysis.eligibility.label}</span>
-                    <span className="font-mono text-[10px] uppercase opacity-80">
-                      {analysis.eligibility.basis}
-                    </span>
-                  </div>
-                  <ul className="space-y-1 text-[11px]">
-                    {(analysis.eligibility.reasons || []).map((reason, idx) => (
-                      <li key={idx} className="flex items-start gap-2">
-                        <span className="rounded bg-slate-950/60 px-1.5 py-0.5 font-mono text-[10px] uppercase shrink-0">
-                          {reason.source}
-                        </span>
-                        <span>{reason.summary}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-
-              {/* Verification Matrix */}
-              {analysis.checks && (
-                <div className="rounded-xl border border-slate-800 bg-slate-950/75 p-3 space-y-2">
-                  <div className="flex items-center justify-between text-xs font-semibold text-slate-200">
-                    <span className="flex items-center gap-1.5">
-                      <HelpCircle className="h-3.5 w-3.5 text-cyan-400" />
-                      Triage &amp; Verification Status
-                    </span>
-                    <span className="text-[11px] font-normal text-slate-400">
-                      Distinguishes verified vs missing/partial checks
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-3">
-                    <div className="flex items-center justify-between gap-1 rounded bg-slate-900 px-2 py-1">
-                      <span className="text-slate-400">Assignee</span>
-                      <StatusPill status={analysis.checks.assignment} />
-                    </div>
-                    <div className="flex items-center justify-between gap-1 rounded bg-slate-900 px-2 py-1">
-                      <span className="text-slate-400">Dup PRs</span>
-                      <StatusPill status={analysis.checks.duplicate_prs} />
-                    </div>
-                    <div className="flex items-center justify-between gap-1 rounded bg-slate-900 px-2 py-1">
-                      <span className="text-slate-400">Guidelines</span>
-                      <StatusPill status={analysis.checks.guidelines} />
-                    </div>
-                    <div className="flex items-center justify-between gap-1 rounded bg-slate-900 px-2 py-1">
-                      <span className="text-slate-400">AI Policy</span>
-                      <StatusPill status={analysis.checks.ai_policy} />
-                    </div>
-                    <div className="flex items-center justify-between gap-1 rounded bg-slate-900 px-2 py-1">
-                      <span className="text-slate-400">License</span>
-                      <StatusPill status={analysis.checks.license} />
-                    </div>
-                    <div className="flex items-center justify-between gap-1 rounded bg-slate-900 px-2 py-1">
-                      <span className="text-slate-400">Approval</span>
-                      <StatusPill status={analysis.checks.maintainer_approval} />
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {/* Score Breakdown */}
-              {analysis.score_reasons?.length > 0 && (
-                <div className="rounded-xl border border-slate-800 bg-slate-950/75 p-3 space-y-1.5">
-                  <div className="text-xs font-semibold text-slate-200">
-                    Explainable Score Breakdown ({analysis.score}/100)
-                  </div>
-                  <ul className="space-y-1 text-[11px]">
-                    {analysis.score_reasons.map((r, i) => (
-                      <li key={i} className="flex items-start justify-between gap-2">
-                        <span className="text-slate-300">
-                          <strong className="text-slate-100">{r.label}:</strong> {r.evidence}
-                        </span>
-                        <span
-                          className={`shrink-0 font-mono font-semibold ${
-                            r.delta > 0
-                              ? 'text-emerald-300'
-                              : r.delta < 0
-                                ? 'text-rose-300'
-                                : 'text-slate-400'
-                          }`}
-                        >
-                          {r.delta > 0 ? `+${r.delta}` : r.delta}
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-
-              {analysis.gsoc && (
-                <div
-                  className={`rounded-xl border p-3 text-xs space-y-1.5 ${
-                    analysis.gsoc.is_listed_project
-                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
-                      : 'border-slate-700 bg-slate-950 text-slate-300'
-                  }`}
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2 font-semibold">
-                    <span className="flex items-center gap-1.5">
-                      {analysis.gsoc.is_listed_project ? (
-                        <Award className="h-4 w-4 text-emerald-400" />
-                      ) : (
-                        <Building2 className="h-4 w-4 text-slate-400" />
-                      )}
-                      {analysis.gsoc.badge_label || `GSoC Org: ${analysis.gsoc.name}`}
-                    </span>
-                    <span className="text-[11px] font-normal text-slate-400">
-                      Org years: {analysis.gsoc.years.join(', ')}
-                    </span>
-                  </div>
-                  {analysis.gsoc.disclaimer && (
-                    <p className="text-[11px] text-slate-300/90">{analysis.gsoc.disclaimer}</p>
-                  )}
-                  <div className="flex flex-wrap gap-2">
-                    {analysis.gsoc.sources?.map((s) => (
-                      <a
-                        key={s.year}
-                        href={s.url}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="underline hover:text-white"
-                      >
-                        GSoC {s.year} archive
-                      </a>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {analysis.warnings?.length > 0 && (
-                <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3.5 space-y-1.5">
-                  <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-200">
-                    <AlertTriangle className="h-4 w-4 text-amber-400" />
-                    Pre-Contribution Warnings
-                  </div>
-                  <ul className="list-disc pl-5 text-xs text-amber-100/90 space-y-1">
-                    {analysis.warnings.map((w, i) => (
-                      <li key={i}>{w}</li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-
-              {((analysis.claimed_in_comments?.length || 0) > 0 ||
-                (analysis.unresolved_design_signals?.length || 0) > 0) && (
-                <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3.5 space-y-2 text-xs text-rose-100">
-                  <div className="font-semibold text-rose-200">
-                    Comment Thread Risk Signals (Read-Only Data)
-                  </div>
-                  {(analysis.claimed_in_comments || []).map((sig, idx) => (
-                    <div key={`c-${idx}`} className="rounded bg-slate-950/60 p-2 text-[11px]">
-                      <span className="font-semibold">Claimed signal by @{sig.author}:</span>{' '}
-                      <span className="text-slate-300">{sig.excerpt}</span>{' '}
-                      {sig.url && (
-                        <a href={sig.url} target="_blank" rel="noreferrer" className="text-cyan-300 underline">
-                          Comment ↗
-                        </a>
-                      )}
-                    </div>
-                  ))}
-                  {(analysis.unresolved_design_signals || []).map((sig, idx) => (
-                    <div key={`d-${idx}`} className="rounded bg-slate-950/60 p-2 text-[11px]">
-                      <span className="font-semibold">Unresolved design/approval by @{sig.author}:</span>{' '}
-                      <span className="text-slate-300">{sig.excerpt}</span>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              <div>
-                <h2 className="mb-1.5 text-xs font-semibold uppercase tracking-wider text-slate-400">
-                  Duplicate / Linked Open PRs ({analysis.duplicate_prs?.length || 0})
-                </h2>
-                {analysis.duplicate_prs?.length > 0 ? (
-                  <div className="space-y-2">
-                    {analysis.duplicate_prs.map((pr, idx) => (
-                      <a
-                        key={idx}
-                        href={pr.url}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="flex items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-slate-950 px-3 py-2 text-xs text-amber-200 hover:border-amber-400"
-                      >
-                        <span className="truncate">{pr.title}</span>
-                        <ExternalLink className="h-3.5 w-3.5 shrink-0" />
-                      </a>
-                    ))}
-                  </div>
-                ) : (
-                  <div className="flex items-center gap-1.5 rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-3 py-2 text-xs text-emerald-300">
-                    <CheckCircle2 className="h-4 w-4" />
-                    No conflicting open PRs detected in timeline or title/body scan.
-                  </div>
-                )}
-              </div>
-
-              <div>
-                <h2 className="mb-1.5 text-xs font-semibold uppercase tracking-wider text-slate-400">
-                  Issue Description
-                </h2>
-                <div className="max-h-64 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950 p-3.5 text-xs leading-relaxed whitespace-pre-wrap text-slate-300">
-                  {analysis.body || 'No issue description provided.'}
-                </div>
-              </div>
-
-              <div>
-                <div className="mb-1.5 flex items-center justify-between">
-                  <h2 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-400">
-                    <FileText className="h-3.5 w-3.5" />
-                    Discovered Guidelines &amp; AI Policies
-                  </h2>
-                  {analysis.guidelines && (
-                    <a
-                      href={analysis.guidelines.url}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="text-xs text-cyan-300 hover:underline"
-                    >
-                      {analysis.guidelines.path} ↗
-                    </a>
-                  )}
-                </div>
-                {analysis.guidelines ? (
-                  <div className="space-y-2">
-                    {analysis.guidelines.sources?.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5">
-                        {analysis.guidelines.sources.map((src) => (
-                          <a
-                            key={src.path}
-                            href={src.url}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-200 hover:border-cyan-500/40"
-                          >
-                            <span className="font-mono">{src.path}</span>
-                            <span className="rounded bg-slate-800 px-1 text-[9px] uppercase text-slate-400">
-                              {src.kind}
-                            </span>
-                            {src.mentions_ai && (
-                              <span className="rounded bg-amber-500/20 px-1 text-[9px] font-semibold text-amber-200">
-                                AI Policy
-                              </span>
-                            )}
-                          </a>
-                        ))}
-                      </div>
-                    )}
-                    <div className="max-h-56 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950 p-3.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-slate-300">
-                      {analysis.guidelines.text}
-                    </div>
-                  </div>
-                ) : (
-                  <div className="rounded-xl border border-slate-800 bg-slate-950 p-3 text-xs text-slate-400">
-                    No CONTRIBUTING, AGENTS.md, or README policy documentation found. Assisted AI planning is disabled; review repository manually.
-                  </div>
-                )}
-              </div>
-
-              {analysis.comments?.length > 0 && (
-                <div>
-                  <h2 className="mb-1.5 text-xs font-semibold uppercase tracking-wider text-slate-400">
-                    Recent Comments ({analysis.comments.length})
-                  </h2>
-                  <div className="max-h-52 space-y-2 overflow-y-auto">
-                    {analysis.comments.map((c, idx) => (
-                      <div key={idx} className="rounded-xl border border-slate-800 bg-slate-950 p-3 text-xs">
-                        <div className="flex items-center justify-between text-slate-400">
-                          <span className="font-semibold text-slate-200">@{c.author}</span>
-                          <a href={c.url} target="_blank" rel="noreferrer" className="text-cyan-400 hover:underline">
-                            Link
-                          </a>
-                        </div>
-                        <p className="mt-1 whitespace-pre-wrap text-slate-300">{c.body}</p>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </article>
-          </div>
-
-          {/* RIGHT COLUMN: Suggestions, Planning, Pipeline, Readiness & Approval */}
-          <div className="space-y-4 lg:col-span-6">
-            <section className="rounded-2xl border border-slate-800 bg-slate-900/75 p-5 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h2 className="flex items-center gap-2 text-base font-semibold text-white">
-                    <Sparkles className="h-4 w-4 text-cyan-400" />
-                    Actionable File Suggestions &amp; Planning
-                  </h2>
-                  <p className="text-xs text-slate-400">
-                    {health?.gemini
-                      ? 'Gemini + LangGraph enabled for eligible issues, or author manually.'
-                      : 'Gemini API key optional — uses grounded manual plan + editor.'}
-                  </p>
-                </div>
-
+      {!analyzing && analysis && (
+        <div className="space-y-6">
+          {/* Selected Issue Summary */}
+          <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900/80 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-1.5">
                 <div className="flex flex-wrap items-center gap-2">
-                  <label className="flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-950 px-2 py-1 text-xs text-slate-300">
-                    <span className="text-[11px] text-slate-400">Stage:</span>
-                    <select
-                      aria-label="Workspace pipeline stage"
-                      value={stage}
-                      onChange={(e) => {
-                        setSaveMessage('')
-                        setStage(e.target.value)
-                      }}
-                      className="bg-transparent text-xs font-medium text-cyan-300 focus:outline-none"
-                    >
-                      {PIPELINE_STAGES.map((s) => (
-                        <option key={s.id} value={s.id} className="bg-slate-950">
-                          {s.label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <span className="rounded-md border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px] text-cyan-300">
-                    Mode: {planMode}
+                  <span className="font-mono text-xs text-cyan-700 dark:text-cyan-300">
+                    {analysis.repo}#{analysis.number}
+                  </span>
+                  <span className="rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs font-semibold text-slate-800 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200">
+                    Score {analysis.score}/100
+                  </span>
+                  <span className={`rounded-md border px-2 py-0.5 text-xs font-semibold ${eligMeta.cls}`}>
+                    {simpleEligibility}
                   </span>
                 </div>
+                <h2 className="text-lg font-bold text-slate-900 dark:text-white">{analysis.title}</h2>
+                <p className="text-sm text-slate-600 dark:text-slate-400">{simpleSummary}</p>
               </div>
 
-              {stageUpdatedAt && (
-                <div className="text-[11px] text-slate-400">
-                  Last saved stage timestamp: {formatRelativeDate(stageUpdatedAt)} ({stageUpdatedAt})
-                </div>
-              )}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onToggleSave({
+                      id: analysis.id,
+                      repo: analysis.repo,
+                      number: analysis.number,
+                      title: analysis.title,
+                      url: analysis.url,
+                      score: analysis.score,
+                      stage,
+                      stage_updated_at: stageUpdatedAt,
+                    })
+                  }
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium ${
+                    isSaved
+                      ? 'border-cyan-300 bg-cyan-50 text-cyan-800 dark:border-cyan-500/40 dark:bg-cyan-500/15 dark:text-cyan-200'
+                      : 'border-slate-300 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300'
+                  }`}
+                >
+                  {isSaved ? <BookmarkCheck className="h-4 w-4" /> : <Bookmark className="h-4 w-4" />}
+                  {isSaved ? 'Saved' : 'Save'}
+                </button>
+                <a
+                  href={analysis.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+                >
+                  GitHub <ExternalLink className="h-3.5 w-3.5" />
+                </a>
+              </div>
+            </div>
 
-              {analysis.ai_policy_warning && (
-                <div className="flex items-start gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
-                  <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
-                  <span>
-                    Guidelines mention AI/LLM tools. Verify maintainer policy before using assisted planning; prefer Manual Planning if AI is restricted.
-                  </span>
-                </div>
-              )}
-
-              <label className="flex items-start gap-2.5 rounded-xl border border-slate-800 bg-slate-950 p-3 text-xs text-slate-200 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={policyReviewed}
-                  onChange={(e) => setPolicyReviewed(e.target.checked)}
-                  className="mt-0.5 h-4 w-4 rounded border-slate-600 accent-cyan-500"
-                />
-                <span>
-                  I have reviewed the repository&apos;s guidelines, license, AI policy, and duplicate PR status.
-                </span>
-              </label>
-
-              {/* Suggested Public Source & Test Files */}
-              <div className="rounded-xl border border-slate-800 bg-slate-950/75 p-3 space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="flex items-center gap-1.5 text-xs font-semibold text-slate-200">
-                    <FileCode2 className="h-3.5 w-3.5 text-cyan-400" />
-                    Suggested Source &amp; Test Paths ({selectedPaths.length}/5 selected)
-                  </span>
-                  <button
-                    type="button"
-                    onClick={handleLoadFiles}
-                    disabled={loadingFiles}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-200 hover:border-cyan-500/40"
-                  >
-                    {loadingFiles ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <FolderSearch className="h-3.5 w-3.5 text-cyan-400" />
-                    )}
-                    Browse Repo Tree
-                  </button>
-                </div>
-
-                {suggestedFiles.length > 0 ? (
-                  <div className="space-y-1.5">
-                    {suggestedFiles.map((s) => {
-                      const active = selectedPaths.includes(s.path)
-                      return (
-                        <div
-                          key={s.path}
-                          className={`flex flex-wrap items-start justify-between gap-2 rounded-lg border p-2 text-xs ${
-                            active
-                              ? 'border-cyan-500/40 bg-cyan-500/10'
-                              : 'border-slate-800 bg-slate-900/70'
-                          }`}
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span
-                                className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
-                                  s.role === 'test'
-                                    ? 'bg-emerald-500/15 text-emerald-300'
-                                    : s.role === 'docs'
-                                      ? 'bg-indigo-500/15 text-indigo-300'
-                                      : 'bg-cyan-500/15 text-cyan-300'
-                                }`}
-                              >
-                                {s.role}
-                              </span>
-                              <code className="truncate font-mono text-[11px] text-slate-100">
-                                {s.path}
-                              </code>
-                            </div>
-                            <p className="mt-1 text-[11px] text-slate-400">
-                              {s.reasons.join(' • ')}
-                            </p>
-                          </div>
-
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <a
-                              href={s.github_url}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-300 hover:text-white"
-                              title="View file on GitHub"
-                            >
-                              Source ↗
-                            </a>
-                            <button
-                              type="button"
-                              onClick={() => togglePath(s.path)}
-                              className={`rounded px-2 py-1 text-[11px] font-semibold ${
-                                active
-                                  ? 'bg-cyan-500 text-slate-950'
-                                  : 'border border-slate-700 bg-slate-950 text-slate-200 hover:border-cyan-500/40'
-                              }`}
-                            >
-                              {active ? 'Selected' : 'Select'}
-                            </button>
-                          </div>
-                        </div>
-                      )
-                    })}
+            {analysis.warnings?.length > 0 && (
+              <div className="rounded-xl border border-amber-200 bg-amber-50/80 p-3 text-xs text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200 space-y-1">
+                {analysis.warnings.slice(0, 2).map((w, i) => (
+                  <div key={i} className="flex items-start gap-2">
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span>{w}</span>
                   </div>
-                ) : (
-                  <p className="text-[11px] text-slate-400">
-                    {analysis.tree_status === 'rate_limited'
-                      ? 'Automatic suggestions skipped due to GitHub rate limit. Browse repo tree or enter paths manually below.'
-                      : 'No automatic filename/symbol matches found from issue text. Browse repo tree or add paths manually below.'}
-                  </p>
-                )}
+                ))}
+              </div>
+            )}
+          </section>
 
-                {repoFiles.length > 0 && (
-                  <div className="space-y-2 border-t border-slate-800 pt-2">
+          {/* Simple Preparation Steps */}
+          <section className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+            {/* Step 1: Relevant Files */}
+            <div className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900/80 lg:col-span-5">
+              <div className="flex items-center justify-between">
+                <h3 className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
+                  <FileCode2 className="h-4 w-4 text-cyan-600 dark:text-cyan-400" />
+                  1. Target Files
+                </h3>
+                <span className="text-xs text-slate-500 dark:text-slate-400">{selectedPaths.length}/5 selected</span>
+              </div>
+
+              {(analysis.suggested_files || []).length > 0 && (
+                <div className="space-y-1.5">
+                  {analysis.suggested_files.map((sf) => {
+                    const checked = selectedPaths.includes(sf.path)
+                    return (
+                      <label
+                        key={sf.path}
+                        className={`flex cursor-pointer items-start gap-2.5 rounded-xl border p-2.5 text-xs ${
+                          checked
+                            ? 'border-cyan-300 bg-cyan-50/60 dark:border-cyan-500/40 dark:bg-cyan-500/10'
+                            : 'border-slate-200 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-950/60'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => togglePath(sf.path)}
+                          className="mt-0.5 rounded border-slate-300 text-cyan-600"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate font-mono font-medium text-slate-900 dark:text-slate-100">
+                            {sf.path}
+                          </div>
+                          {sf.reasons?.[0] && (
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400">{sf.reasons[0]}</div>
+                          )}
+                        </div>
+                      </label>
+                    )
+                  })}
+                </div>
+              )}
+
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={customPath}
+                  onChange={(e) => {
+                    setCustomPath(e.target.value)
+                    setPathError('')
+                  }}
+                  placeholder="Add file path (e.g. src/app.py)"
+                  className="flex-1 rounded-xl border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+                <button
+                  type="button"
+                  onClick={addCustomPath}
+                  className="rounded-xl border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                >
+                  Add
+                </button>
+              </div>
+              {pathError && <p className="text-xs text-rose-600 dark:text-rose-300">{pathError}</p>}
+
+              <details className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-800 dark:bg-slate-950/60">
+                <summary className="cursor-pointer font-medium text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                  <FolderSearch className="h-3.5 w-3.5" />
+                  Browse repository tree
+                </summary>
+                <div className="mt-2.5 space-y-2">
+                  <div className="flex gap-1.5">
                     <input
                       type="text"
                       value={filesFilter}
                       onChange={(e) => setFilesFilter(e.target.value)}
-                      placeholder="Filter loaded tree paths..."
-                      aria-label="Filter loaded repository paths"
-                      className="w-full rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200 focus:border-cyan-500 focus:outline-none"
+                      placeholder="Filter path..."
+                      className="flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
                     />
-                    <div className="max-h-32 overflow-y-auto space-y-1 pr-1">
-                      {repoFiles
-                        .filter((f) => !filesFilter || f.toLowerCase().includes(filesFilter.toLowerCase()))
-                        .slice(0, 60)
-                        .map((path) => {
-                          const checked = selectedPaths.includes(path)
-                          return (
-                            <label
-                              key={path}
-                              className="flex items-center gap-2 rounded px-2 py-1 text-[11px] font-mono text-slate-300 hover:bg-slate-900 cursor-pointer"
-                            >
-                              <input
-                                type="checkbox"
-                                checked={checked}
-                                onChange={() => togglePath(path)}
-                                disabled={!checked && selectedPaths.length >= 5}
-                                className="accent-cyan-500"
-                              />
-                              <span className="truncate">{path}</span>
-                            </label>
-                          )
-                        })}
-                    </div>
+                    <button
+                      type="button"
+                      onClick={handleLoadFiles}
+                      disabled={loadingFiles}
+                      className="rounded-lg bg-cyan-600 px-2.5 py-1 text-xs font-semibold text-white dark:bg-cyan-500/20 dark:text-cyan-200"
+                    >
+                      {loadingFiles ? 'Loading...' : 'Load'}
+                    </button>
                   </div>
-                )}
+                  {repoFiles.length > 0 && (
+                    <div className="max-h-40 overflow-y-auto space-y-1">
+                      {repoFiles.map((f) => (
+                        <button
+                          key={f}
+                          type="button"
+                          onClick={() => togglePath(f)}
+                          className="block w-full truncate rounded px-2 py-1 text-left font-mono text-[11px] hover:bg-slate-200 dark:hover:bg-slate-800"
+                        >
+                          {f}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </details>
+            </div>
 
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    value={customPath}
-                    onChange={(e) => setCustomPath(e.target.value)}
-                    placeholder="Manual override: e.g. src/app.py"
-                    aria-label="Manual repository file path override"
-                    className="flex-1 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs font-mono text-slate-200 focus:border-cyan-500 focus:outline-none"
-                  />
+            {/* Step 2: Plan & Progress */}
+            <div className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900/80 lg:col-span-7">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                  2. Preparation Steps &amp; Notes
+                </h3>
+                <div className="flex items-center gap-2">
+                  <select
+                    aria-label="Workspace pipeline stage"
+                    value={stage}
+                    onChange={(e) => setStage(e.target.value)}
+                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  >
+                    {PIPELINE_STAGES.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        Stage: {s.label}
+                      </option>
+                    ))}
+                  </select>
                   <button
                     type="button"
-                    onClick={addCustomPath}
-                    className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200 hover:border-slate-600"
+                    onClick={applyManualTemplate}
+                    className="rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                   >
-                    Add Path
+                    Manual Template
                   </button>
                 </div>
-
-                {pathError && (
-                  <p role="alert" className="text-[11px] text-rose-300">
-                    {pathError}
-                  </p>
-                )}
-
-                {selectedPaths.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5">
-                    {selectedPaths.map((path) => (
-                      <button
-                        key={path}
-                        type="button"
-                        onClick={() => togglePath(path)}
-                        className="rounded-md border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 font-mono text-[11px] text-cyan-200 hover:bg-rose-500/20 hover:text-rose-200"
-                        title="Click to remove"
-                      >
-                        {path} ×
-                      </button>
-                    ))}
-                  </div>
-                )}
               </div>
 
-              <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={includeDraftPatch}
-                  onChange={(e) => setIncludeDraftPatch(e.target.checked)}
-                  className="accent-cyan-500"
-                />
-                <span>Include optional unexecuted candidate draft patch proposal</span>
-              </label>
-
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={handleAssistedPlan}
-                  disabled={planning || !policyReviewed || !eligibleForAssisted}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-400 disabled:cursor-not-allowed disabled:opacity-45"
-                  title={
-                    !eligibleForAssisted
-                      ? 'Requires open, unassigned issue with no duplicate PRs and CONTRIBUTING guidelines'
-                      : !policyReviewed
-                        ? 'Confirm policy review first'
-                        : 'Generate assisted plan'
-                  }
-                >
-                  {planning ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-                  Run Assisted Plan
-                </button>
-                <button
-                  type="button"
-                  onClick={applyManualTemplate}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-xs font-semibold text-slate-200 hover:border-slate-600"
-                >
-                  <Wrench className="h-3.5 w-3.5" />
-                  Use Manual Template
-                </button>
-                <button
-                  type="button"
-                  onClick={handleSavePlan}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/20"
-                >
-                  <Save className="h-3.5 w-3.5" />
-                  Save Plan
-                </button>
-              </div>
-
-              {planError && (
-                <div role="alert" className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
-                  {planError}
-                </div>
-              )}
-              {planWarning && (
-                <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
-                  {planWarning}
-                </div>
-              )}
-              {saveMessage && (
-                <div role="status" className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-2.5 text-xs text-emerald-200">
-                  {saveMessage}
-                </div>
-              )}
-
-              <div>
-                <label htmlFor="plan-editor" className="mb-1 block text-xs font-medium text-slate-300">
-                  Implementation Plan (Editable)
-                </label>
-                <textarea
-                  id="plan-editor"
-                  rows={7}
-                  value={planText}
-                  onChange={(e) => {
-                    setSaveMessage('')
-                    setPlanText(e.target.value)
-                  }}
-                  placeholder="Write your manual plan or run Assisted Plan..."
-                  className="w-full rounded-xl border border-slate-700 bg-slate-950 p-3 font-mono text-xs leading-relaxed text-slate-200 placeholder:text-slate-600 focus:border-cyan-500 focus:outline-none"
-                />
-              </div>
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="space-y-3">
                 <div>
-                  <label htmlFor="test-plan-editor" className="mb-1 block text-xs font-medium text-slate-300">
+                  <label htmlFor="ws-plan-notes" className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">
+                    Implementation Plan
+                  </label>
+                  <textarea
+                    id="ws-plan-notes"
+                    rows={5}
+                    value={planText}
+                    onChange={(e) => setPlanText(e.target.value)}
+                    placeholder="Write step-by-step notes for your local fix..."
+                    className="w-full rounded-xl border border-slate-300 bg-white p-3 text-xs text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="ws-test-plan" className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">
                     Test Plan
                   </label>
                   <textarea
-                    id="test-plan-editor"
-                    rows={4}
+                    id="ws-test-plan"
+                    rows={3}
                     value={testPlan}
-                    onChange={(e) => {
-                      setSaveMessage('')
-                      setTestPlan(e.target.value)
-                    }}
-                    placeholder="Document exact test files & local commands..."
-                    className="w-full rounded-xl border border-slate-700 bg-slate-950 p-2.5 font-mono text-[11px] text-slate-200 placeholder:text-slate-600 focus:border-cyan-500 focus:outline-none"
+                    onChange={(e) => setTestPlan(e.target.value)}
+                    placeholder="Commands and edge cases to test locally..."
+                    className="w-full rounded-xl border border-slate-300 bg-white p-3 text-xs text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                   />
                 </div>
-                <div>
-                  <label htmlFor="risk-notes-editor" className="mb-1 block text-xs font-medium text-slate-300">
-                    Risk &amp; Policy Notes
-                  </label>
-                  <textarea
-                    id="risk-notes-editor"
-                    rows={4}
-                    value={riskNotes}
-                    onChange={(e) => {
-                      setSaveMessage('')
-                      setRiskNotes(e.target.value)
-                    }}
-                    placeholder="Track edge cases, license, AI policy & maintainer notes..."
-                    className="w-full rounded-xl border border-slate-700 bg-slate-950 p-2.5 font-mono text-[11px] text-slate-200 placeholder:text-slate-600 focus:border-cyan-500 focus:outline-none"
-                  />
-                </div>
-              </div>
 
-              {(draftPatch || includeDraftPatch) && (
-                <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-3 space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-amber-200">
-                      Candidate Draft Patch Proposal — UNEXECUTED DRAFT ONLY
-                    </span>
-                    {draftPatch && (
-                      <button
-                        type="button"
-                        onClick={handleCopyPatch}
-                        className="inline-flex items-center gap-1 text-[11px] text-cyan-300 hover:underline"
-                      >
-                        <Copy className="h-3 w-3" />
-                        {copiedPatch ? 'Copied patch!' : 'Copy draft patch'}
-                      </button>
-                    )}
-                  </div>
-                  <p className="text-[11px] text-amber-200/80">
-                    Not compiled, tested, or applied. Review line-by-line and test locally before committing.
-                  </p>
-                  <textarea
-                    aria-label="Unexecuted candidate draft patch"
-                    rows={5}
-                    value={draftPatch}
-                    onChange={(e) => {
-                      setSaveMessage('')
-                      setDraftPatch(e.target.value)
-                    }}
-                    placeholder="Run Assisted Plan or Manual Template with draft patch checked..."
-                    className="w-full rounded-lg border border-slate-800 bg-slate-950 p-2.5 font-mono text-[11px] text-amber-100 placeholder:text-slate-600 focus:border-amber-400 focus:outline-none"
-                  />
-                </div>
-              )}
-
-              <div className="grid grid-cols-1 gap-3">
-                <div>
-                  <label htmlFor="pr-title" className="mb-1 block text-xs font-medium text-slate-300">
-                    Draft PR Title
-                  </label>
-                  <input
-                    id="pr-title"
-                    type="text"
-                    value={prTitle}
-                    onChange={(e) => {
-                      setSaveMessage('')
-                      setPrTitle(e.target.value)
-                    }}
-                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-cyan-500 focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <div className="mb-1 flex items-center justify-between">
-                    <label htmlFor="pr-body" className="text-xs font-medium text-slate-300">
-                      Draft PR Description
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label htmlFor="ws-pr-title" className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">
+                      Draft PR Title
                     </label>
+                    <input
+                      id="ws-pr-title"
+                      type="text"
+                      value={prTitle}
+                      onChange={(e) => setPrTitle(e.target.value)}
+                      className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                  </div>
+                  <div className="flex items-end gap-2">
+                    <button
+                      type="button"
+                      onClick={handleSavePlan}
+                      className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-cyan-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-cyan-700 dark:bg-cyan-500 dark:text-slate-950"
+                    >
+                      <Save className="h-3.5 w-3.5" />
+                      Save Progress
+                    </button>
                     <button
                       type="button"
                       onClick={handleCopyDraft}
-                      className="inline-flex items-center gap-1 text-[11px] text-cyan-300 hover:underline"
+                      className="inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
                     >
-                      <Copy className="h-3 w-3" />
-                      {copiedDraft ? 'Copied!' : 'Copy draft'}
+                      <Copy className="h-3.5 w-3.5" />
+                      {copiedDraft ? 'Copied' : 'Copy PR Draft'}
                     </button>
                   </div>
-                  <textarea
-                    id="pr-body"
-                    rows={4}
-                    value={prBody}
-                    onChange={(e) => {
-                      setSaveMessage('')
-                      setPrBody(e.target.value)
-                    }}
-                    className="w-full rounded-xl border border-slate-700 bg-slate-950 p-2.5 text-xs text-slate-200 focus:border-cyan-500 focus:outline-none"
-                  />
                 </div>
-              </div>
-            </section>
 
-            {/* READINESS CHECKLIST WITH EVIDENCE NOTES & TIMESTAMPS */}
-            <section className="rounded-2xl border border-slate-800 bg-slate-900/75 p-5 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h2 className="flex items-center gap-2 text-base font-semibold text-white">
-                    <ClipboardCheck className="h-4 w-4 text-emerald-400" />
-                    Readiness Checklist
-                  </h2>
-                  <p className="text-xs text-slate-400">{readinessResult.basis}</p>
-                </div>
-                <div className="flex items-center gap-2">
-                  <span className="text-[11px] text-slate-400">
-                    {readinessResult.evidence_count || 0}/6 with evidence
-                  </span>
-                  <span
-                    className={`rounded-full px-3 py-1 text-xs font-semibold ${
-                      readinessResult.ready
-                        ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40'
-                        : 'bg-slate-800 text-slate-300'
-                    }`}
-                  >
-                    {readinessResult.score}% Ready
-                  </span>
-                </div>
+                {saveMessage && <p className="text-xs text-emerald-700 dark:text-emerald-300">{saveMessage}</p>}
+                {planError && <p className="text-xs text-rose-600 dark:text-rose-300">{planError}</p>}
               </div>
+            </div>
+          </section>
 
-              <div className="h-2 w-full overflow-hidden rounded-full bg-slate-950">
-                <div
-                  className={`h-full transition-all duration-300 ${
-                    readinessResult.ready ? 'bg-emerald-400' : 'bg-cyan-400'
-                  }`}
-                  style={{ width: `${readinessResult.score}%` }}
-                />
-              </div>
-
-              <div className="space-y-2.5">
-                {READINESS_ITEMS.map((item) => {
-                  const checked = Boolean(readinessState[item.key])
-                  const ev = readinessEvidence[item.key] || {}
-                  return (
-                    <div
-                      key={item.key}
-                      className="rounded-xl border border-slate-800 bg-slate-950/80 px-3 py-2.5 space-y-2"
-                    >
-                      <label className="flex items-center justify-between gap-3 text-xs text-slate-200 cursor-pointer">
-                        <span className="flex items-center gap-2.5">
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => handleReadinessToggle(item.key)}
-                            className="h-4 w-4 accent-emerald-500"
-                          />
-                          <span>{item.label}</span>
-                        </span>
-                        <span className="flex items-center gap-2 shrink-0">
-                          {ev.updated_at && (
-                            <span className="text-[10px] text-slate-400">
-                              {formatRelativeDate(ev.updated_at)}
-                            </span>
-                          )}
-                          <span className="font-mono text-[11px] text-slate-400">+{item.weight}%</span>
-                        </span>
-                      </label>
-                      <input
-                        type="text"
-                        value={ev.note || ''}
-                        onChange={(e) => handleEvidenceNoteChange(item.key, e.target.value)}
-                        placeholder={`Evidence note for ${item.key} (e.g. command output or file checked)`}
-                        aria-label={`Evidence note for ${item.label}`}
-                        className="w-full rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-200 placeholder:text-slate-600 focus:border-cyan-500 focus:outline-none"
-                      />
-                    </div>
-                  )
-                })}
-              </div>
-            </section>
-
-            {/* EXPLICIT APPROVAL & GITHUB COMPARE URL */}
-            <section className="rounded-2xl border border-slate-800 bg-slate-900/75 p-5 space-y-4">
-              <div>
-                <h2 className="flex items-center gap-2 text-base font-semibold text-white">
-                  <GitCompare className="h-4 w-4 text-cyan-400" />
-                  Explicit Review &amp; GitHub Compare Gate
-                </h2>
-                <p className="mt-0.5 text-xs text-slate-400">
-                  OpenSource Radar NEVER automatically commits, forks, contacts maintainers, or submits PRs. After pushing your reviewed branch to your fork, generate a Compare URL to open GitHub&apos;s PR preview.
-                </p>
-              </div>
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div>
-                  <label htmlFor="fork-owner" className="mb-1 block text-xs font-medium text-slate-300">
-                    Your GitHub Username / Fork Owner
-                  </label>
-                  <input
-                    id="fork-owner"
-                    type="text"
-                    value={forkOwner}
-                    onChange={(e) => {
-                      setSaveMessage('')
-                      setForkOwner(e.target.value)
-                    }}
-                    placeholder="e.g. your-github-handle"
-                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-slate-100 focus:border-cyan-500 focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="branch-name" className="mb-1 block text-xs font-medium text-slate-300">
-                    Pushed Branch Name
-                  </label>
-                  <input
-                    id="branch-name"
-                    type="text"
-                    value={branchName}
-                    onChange={(e) => {
-                      setSaveMessage('')
-                      setBranchName(e.target.value)
-                    }}
-                    placeholder="fix/issue-123"
-                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-slate-100 focus:border-cyan-500 focus:outline-none"
-                  />
-                </div>
-              </div>
-
-              <label className="flex items-start gap-2.5 rounded-xl border border-emerald-500/25 bg-emerald-500/5 p-3 text-xs text-slate-200 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={explicitApproval}
-                  onChange={(e) => setExplicitApproval(e.target.checked)}
-                  className="mt-0.5 h-4 w-4 accent-emerald-500"
-                />
-                <span>
-                  I explicitly confirm I have reviewed my diff, verified local tests/lint, and want to open GitHub Compare to inspect and submit the PR manually.
+          {/* Expandable Advanced Sections */}
+          <div className="space-y-3">
+            {/* 1. Risk, Policy & Evidence Details */}
+            <details className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900/80">
+              <summary className="cursor-pointer flex items-center justify-between text-sm font-bold text-slate-900 dark:text-white">
+                <span className="flex items-center gap-2">
+                  <ShieldAlert className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+                  Risk, Policy &amp; Evidence Details
                 </span>
-              </label>
+                <span className="text-xs font-normal text-slate-500 dark:text-slate-400">
+                  {analysis.duplicate_prs?.length || 0} open PRs • {analysis.guidelines?.path || 'No policy doc'}
+                </span>
+              </summary>
 
-              <button
-                type="button"
-                onClick={handleBuildCompareUrl}
-                disabled={
-                  generatingCompare ||
-                  !readinessResult.ready ||
-                  !explicitApproval ||
-                  !forkOwner.trim() ||
-                  !branchName.trim()
-                }
-                className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-45"
-              >
-                {generatingCompare ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <ShieldCheck className="h-4 w-4" />
-                )}
-                Generate Reviewed GitHub Compare URL
-              </button>
-
-              {compareError && (
-                <div role="alert" className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
-                  {compareError}
+              <div className="mt-4 space-y-4 text-xs">
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                  {Object.entries(analysis.checks || {}).map(([k, v]) => (
+                    <div
+                      key={k}
+                      className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 dark:border-slate-800 dark:bg-slate-950"
+                    >
+                      <span className="capitalize text-slate-600 dark:text-slate-400">{k.replace(/_/g, ' ')}</span>
+                      <StatusPill status={v} />
+                    </div>
+                  ))}
                 </div>
-              )}
 
-              {compareResult && (
-                <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-4 space-y-2.5">
-                  <div className="flex items-center justify-between text-xs font-semibold text-emerald-200">
-                    <span>Compare URL Ready ({compareResult.base} ... {compareResult.head})</span>
-                    <span>auto_submitted: false</span>
+                {analysis.score_reasons?.length > 0 && (
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950">
+                    <div className="mb-1.5 font-semibold text-slate-800 dark:text-slate-200">
+                      Score Breakdown ({analysis.score}/100)
+                    </div>
+                    <ul className="space-y-1 text-slate-600 dark:text-slate-400">
+                      {analysis.score_reasons.map((sr, i) => (
+                        <li key={i} className="flex justify-between">
+                          <span>{sr.evidence}</span>
+                          <span className="font-mono font-semibold">{sr.delta >= 0 ? `+${sr.delta}` : sr.delta}</span>
+                        </li>
+                      ))}
+                    </ul>
                   </div>
-                  <p className="text-xs text-emerald-100/90">{compareResult.notice}</p>
-                  <a
-                    href={compareResult.compare_url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-2 rounded-xl bg-slate-950 px-4 py-2 text-xs font-semibold text-emerald-300 ring-1 ring-emerald-500/40 hover:bg-slate-900"
-                  >
-                    Open GitHub Compare
-                    <ExternalLink className="h-3.5 w-3.5" />
-                  </a>
+                )}
+
+                {analysis.duplicate_prs?.length > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="font-semibold text-rose-700 dark:text-rose-300">
+                      Competing / Linked Open Pull Requests
+                    </div>
+                    {analysis.duplicate_prs.map((pr) => (
+                      <a
+                        key={pr.url}
+                        href={pr.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="flex items-center justify-between rounded-lg border border-rose-200 bg-rose-50/70 px-3 py-2 text-rose-900 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-200"
+                      >
+                        <span>#{pr.number}: {pr.title}</span>
+                        <ExternalLink className="h-3.5 w-3.5" />
+                      </a>
+                    ))}
+                  </div>
+                )}
+
+                {analysis.guidelines && (
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-slate-800 dark:text-slate-200">
+                        Policy Doc: {analysis.guidelines.path}
+                      </span>
+                      <a
+                        href={analysis.guidelines.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-cyan-700 hover:underline dark:text-cyan-400"
+                      >
+                        View on GitHub
+                      </a>
+                    </div>
+                    <pre className="max-h-40 overflow-y-auto whitespace-pre-wrap rounded-lg bg-white p-2.5 text-[11px] text-slate-700 dark:bg-slate-900 dark:text-slate-300">
+                      {analysis.guidelines.text}
+                    </pre>
+                  </div>
+                )}
+              </div>
+            </details>
+
+            {/* 2. AI Assisted Plan & Draft Patch */}
+            <details className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900/80">
+              <summary className="cursor-pointer flex items-center justify-between text-sm font-bold text-slate-900 dark:text-white">
+                <span className="flex items-center gap-2">
+                  <Sparkles className="h-4 w-4 text-cyan-600 dark:text-cyan-400" />
+                  AI Assisted Plan &amp; Candidate Draft Patch
+                </span>
+                <span className="text-xs font-normal text-slate-500 dark:text-slate-400">
+                  {health?.gemini ? 'Gemini + Policy Gate' : 'Checklist Mode'}
+                </span>
+              </summary>
+
+              <div className="mt-4 space-y-3 text-xs">
+                <label className="flex cursor-pointer items-center gap-2 text-slate-700 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={policyReviewed}
+                    onChange={(e) => setPolicyReviewed(e.target.checked)}
+                    className="rounded border-slate-300 text-cyan-600"
+                  />
+                  I reviewed the repository guidelines, AI policy, and duplicate PR status.
+                </label>
+
+                <label className="flex cursor-pointer items-center gap-2 text-slate-600 dark:text-slate-400">
+                  <input
+                    type="checkbox"
+                    checked={includeDraftPatch}
+                    onChange={(e) => setIncludeDraftPatch(e.target.checked)}
+                    className="rounded border-slate-300 text-cyan-600"
+                  />
+                  Include an optional unexecuted candidate patch draft (never runs code).
+                </label>
+
+                <button
+                  type="button"
+                  onClick={handleAssistedPlan}
+                  disabled={planning}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-600 px-3.5 py-2 font-semibold text-white hover:bg-cyan-700 disabled:opacity-60 dark:bg-cyan-500/20 dark:text-cyan-200 dark:ring-1 dark:ring-cyan-500/40"
+                >
+                  {planning ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+                  Generate Assisted Plan
+                </button>
+
+                {planWarning && <p className="text-amber-700 dark:text-amber-300">{planWarning}</p>}
+
+                {riskNotes && (
+                  <div>
+                    <div className="mb-1 font-medium text-slate-700 dark:text-slate-300">Risk Notes</div>
+                    <textarea
+                      rows={2}
+                      value={riskNotes}
+                      onChange={(e) => setRiskNotes(e.target.value)}
+                      className="w-full rounded-xl border border-slate-300 bg-slate-50 p-2.5 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+                    />
+                  </div>
+                )}
+
+                {draftPatch && (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-amber-700 dark:text-amber-300">
+                        UNEXECUTED DRAFT ONLY — TEST LOCALLY
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleCopyPatch}
+                        className="inline-flex items-center gap-1 text-slate-600 hover:text-slate-900 dark:text-slate-300"
+                      >
+                        <Copy className="h-3 w-3" />
+                        {copiedPatch ? 'Copied' : 'Copy Patch'}
+                      </button>
+                    </div>
+                    <pre className="max-h-48 overflow-auto rounded-xl border border-slate-200 bg-slate-50 p-3 font-mono text-[11px] dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200">
+                      {draftPatch}
+                    </pre>
+                  </div>
+                )}
+              </div>
+            </details>
+
+            {/* 3. Readiness Checklist & Human Compare URL */}
+            <details className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900/80">
+              <summary className="cursor-pointer flex items-center justify-between text-sm font-bold text-slate-900 dark:text-white">
+                <span className="flex items-center gap-2">
+                  <ClipboardCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                  Readiness Checklist &amp; GitHub Compare Link
+                </span>
+                <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-300">
+                  {readinessResult.score}/100
+                </span>
+              </summary>
+
+              <div className="mt-4 space-y-4 text-xs">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {READINESS_ITEMS.map((item) => {
+                    const checked = Boolean(readinessState[item.key])
+                    const noteVal = (readinessEvidence[item.key] || {}).note || ''
+                    return (
+                      <div
+                        key={item.key}
+                        className="rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/75 space-y-2"
+                      >
+                        <label className="flex cursor-pointer items-center justify-between gap-2 font-medium text-slate-800 dark:text-slate-200">
+                          <span className="flex items-center gap-2">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => handleReadinessToggle(item.key)}
+                              className="rounded border-slate-300 text-emerald-600"
+                            />
+                            {item.label}
+                          </span>
+                          <span className="text-[11px] text-slate-500">+{item.weight}</span>
+                        </label>
+                        <input
+                          type="text"
+                          value={noteVal}
+                          onChange={(e) => handleEvidenceNoteChange(item.key, e.target.value)}
+                          placeholder="Optional evidence note (e.g. pytest -> passed)"
+                          className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200"
+                        />
+                      </div>
+                    )
+                  })}
                 </div>
-              )}
-            </section>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label htmlFor="ws-fork-owner" className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
+                      Your GitHub Fork Owner
+                    </label>
+                    <input
+                      id="ws-fork-owner"
+                      type="text"
+                      value={forkOwner}
+                      onChange={(e) => setForkOwner(e.target.value)}
+                      placeholder="your-github-username"
+                      className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="ws-branch-name" className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
+                      Branch Name
+                    </label>
+                    <input
+                      id="ws-branch-name"
+                      type="text"
+                      value={branchName}
+                      onChange={(e) => setBranchName(e.target.value)}
+                      placeholder="fix/issue-123"
+                      className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label htmlFor="ws-pr-body" className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
+                    PR Description
+                  </label>
+                  <textarea
+                    id="ws-pr-body"
+                    rows={3}
+                    value={prBody}
+                    onChange={(e) => setPrBody(e.target.value)}
+                    className="w-full rounded-xl border border-slate-300 bg-white p-2.5 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                </div>
+
+                <label className="flex cursor-pointer items-center gap-2 font-medium text-slate-800 dark:text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={explicitApproval}
+                    onChange={(e) => setExplicitApproval(e.target.checked)}
+                    className="rounded border-slate-300 text-emerald-600"
+                  />
+                  I reviewed all changes locally and confirm I will review and submit the PR manually on GitHub.
+                </label>
+
+                <button
+                  type="button"
+                  onClick={handleBuildCompareUrl}
+                  disabled={generatingCompare}
+                  className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 font-semibold text-white hover:bg-emerald-700 disabled:opacity-60"
+                >
+                  <GitCompare className="h-4 w-4" />
+                  Generate GitHub Compare URL
+                </button>
+
+                {compareError && <p className="text-rose-600 dark:text-rose-300">{compareError}</p>}
+
+                {compareResult?.compare_url && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-300 bg-emerald-50 p-3 dark:border-emerald-500/30 dark:bg-emerald-500/10">
+                    <span className="flex items-center gap-2 text-emerald-900 dark:text-emerald-200">
+                      <ShieldCheck className="h-4 w-4 shrink-0" />
+                      {compareResult.notice}
+                    </span>
+                    <a
+                      href={compareResult.compare_url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-3 py-1.5 font-semibold text-white hover:bg-emerald-800"
+                    >
+                      Open GitHub Compare <ExternalLink className="h-3.5 w-3.5" />
+                    </a>
+                  </div>
+                )}
+              </div>
+            </details>
           </div>
         </div>
       )}

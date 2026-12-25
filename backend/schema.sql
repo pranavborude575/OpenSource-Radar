@@ -29,3 +29,57 @@ alter table public.radar_plans enable row level security;
 create index if not exists idx_radar_plans_owner_updated_at
   on public.radar_plans (owner, updated_at desc);
 -- No anonymous access. Backend uses service-role key; never expose it client-side.
+
+-- V4 backwards-compatible user accounts and hashed single-use auth tokens.
+create table if not exists public.radar_users (
+  id text primary key,
+  storage_owner text not null unique,
+  email text not null,
+  full_name text not null default '',
+  password_hash text,
+  email_verified boolean not null default false,
+  google_sub text unique,
+  picture text,
+  created_at timestamptz default now(),
+  updated_at timestamptz default now()
+);
+alter table public.radar_users enable row level security;
+create unique index if not exists idx_radar_users_email_lower
+  on public.radar_users (lower(email))
+  where email <> '';
+
+create table if not exists public.radar_auth_tokens (
+  token_hash text primary key,
+  user_id text not null,
+  token_type text not null,
+  expires_at double precision not null,
+  used_at double precision,
+  created_at timestamptz default now()
+);
+alter table public.radar_auth_tokens enable row level security;
+create index if not exists idx_radar_auth_tokens_user_type
+  on public.radar_auth_tokens (user_id, token_type);
+revoke all on table public.radar_auth_tokens from public, anon, authenticated;
+grant all on table public.radar_auth_tokens to service_role;
+
+-- V5 persistent server-side sessions (hashed SIDs, encrypted optional GitHub tokens).
+create table if not exists public.radar_sessions (
+  sid_hash text primary key,
+  user_id text not null,
+  storage_owner text not null,
+  provider text not null,
+  github_connected boolean not null default false,
+  github_data jsonb,
+  github_token_enc text,
+  expires_at double precision not null,
+  revoked_at double precision,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+alter table public.radar_sessions enable row level security;
+create index if not exists idx_radar_sessions_user_id
+  on public.radar_sessions (user_id);
+create index if not exists idx_radar_sessions_expires_at
+  on public.radar_sessions (expires_at);
+revoke all on table public.radar_sessions from public, anon, authenticated;
+grant all on table public.radar_sessions to service_role;

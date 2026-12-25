@@ -3,6 +3,9 @@ uvicorn[standard]
 httpx
 python-dotenv
 itsdangerous
+cryptography
+argon2-cffi
+google-auth
 pytest
 langgraph
 google-genai

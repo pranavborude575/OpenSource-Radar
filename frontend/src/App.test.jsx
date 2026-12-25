@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import App from './App'
-import { parseRepoRef, validateRepoFilePath } from './api'
+import { parseRepoRef, validateRepoFilePath, clearCsrfCache } from './api'
 
 const MOCK_CATALOG = {
   types: [
@@ -36,7 +36,7 @@ const MOCK_CATALOG = {
   gsoc_unannounced_years: [2027],
 }
 
-const MOCK_HEALTH_NO_OAUTH = {
+const MOCK_HEALTH_DEFAULT = {
   status: 'ok',
   google_oauth: false,
   google_callback_url: 'http://localhost:8000/api/auth/google/callback',
@@ -46,6 +46,11 @@ const MOCK_HEALTH_NO_OAUTH = {
   oauth_callback_url: 'http://localhost:8000/api/auth/callback',
   github_scope: 'read:user',
   oauth_required_env: ['GITHUB_CLIENT_ID', 'GITHUB_CLIENT_SECRET', 'FRONTEND_URL', 'BACKEND_URL'],
+  email_delivery: false,
+  email_provider: null,
+  email_required_env: ['EMAIL_PROVIDER', 'RESEND_API_KEY', 'RESEND_FROM', 'SMTP_HOST', 'SMTP_PORT', 'SMTP_USER', 'SMTP_PASSWORD', 'SMTP_FROM'],
+  session_persistence: 'sqlite',
+  storage_backend: 'sqlite',
   gemini: false,
   supabase: false,
   redis: false,
@@ -62,7 +67,6 @@ const MOCK_ISSUE = {
   score_reasons: [
     { label: 'Base open issue', delta: 50, kind: 'neutral', evidence: 'Open issue baseline' },
     { label: 'good first issue', delta: 15, kind: 'positive', evidence: "Maintainer label 'good first issue' present" },
-    { label: 'Recently active', delta: 5, kind: 'positive', evidence: 'Updated 2d ago' },
   ],
   risk_flags: [],
   is_stale: false,
@@ -76,20 +80,13 @@ const MOCK_ISSUE = {
       {
         kind: 'missing',
         source: 'discovery',
-        summary: 'Initial heuristic only — duplicate PRs, comments, guidelines, license, and maintainer approval have not been checked yet.',
+        summary: 'Initial check only — open in Workspace to inspect duplicate PRs and repo rules.',
       },
     ],
-  },
-  checks: {
-    assignment: 'verified_clear',
-    duplicate_prs: 'not_checked',
-    guidelines: 'not_checked',
-    maintainer_approval: 'unverified',
   },
   assigned: false,
   comments: 2,
   updated: '2026-12-23T00:00:00Z',
-  summary: 'Clearer exception when queryset is sliced.',
   stage: 'discovered',
   saved_at: '2026-12-24T00:00:00Z',
   stage_updated_at: '2026-12-24T00:00:00Z',
@@ -99,7 +96,6 @@ const MOCK_ISSUE = {
     years: [2024, 2025, 2026],
     is_listed_project: true,
     match_type: 'listed_project',
-    badge_label: 'GSoC 2026 Listed Project Repo',
     disclaimer: 'Curated primary project repo.',
     source: 'https://summerofcode.withgoogle.com/programs/2026/organizations',
   },
@@ -112,7 +108,6 @@ const MOCK_ORG_ONLY_ISSUE = {
   number: 1728,
   title: 'Support Arrow stream export',
   url: 'https://github.com/apache/datafusion-python/issues/1728',
-  labels: ['enhancement'],
   score: 60,
   gsoc: {
     name: 'Apache Software Foundation',
@@ -120,7 +115,6 @@ const MOCK_ORG_ONLY_ISSUE = {
     years: [2024, 2025, 2026],
     is_listed_project: false,
     match_type: 'org_repo',
-    badge_label: 'Org Namespace Only (GSoC 2026)',
     disclaimer: 'Ordinary repository under a GSoC-participating organization namespace.',
     source: 'https://summerofcode.withgoogle.com/programs/2026/organizations',
   },
@@ -141,15 +135,7 @@ const MOCK_ANALYSIS = {
   stars: 80000,
   language: 'Python',
   license: 'BSD-3-Clause',
-  gsoc: {
-    name: 'Django Software Foundation',
-    owner: 'django',
-    years: [2024, 2025, 2026],
-    is_listed_project: true,
-    badge_label: 'GSoC Listed Project Repo',
-    disclaimer: 'Curated primary project repo.',
-    sources: [{ year: 2026, url: 'https://summerofcode.withgoogle.com/programs/2026/organizations' }],
-  },
+  gsoc: MOCK_ISSUE.gsoc,
   labels: ['bug', 'good first issue'],
   assigned: false,
   duplicate_prs: [],
@@ -176,7 +162,7 @@ const MOCK_ANALYSIS = {
   guidelines: {
     path: 'CONTRIBUTING.md',
     url: 'https://github.com/django/django',
-    text: 'Run pytest.',
+    text: 'Run pytest cleanly.',
     sources: [{ path: 'CONTRIBUTING.md', url: 'https://github.com/django/django', kind: 'contributing', mentions_ai: false }],
   },
   primary_contributing_found: true,
@@ -190,7 +176,7 @@ const MOCK_ANALYSIS = {
     label: 'Potentially Eligible (Approval Unverified)',
     basis: 'deep_analysis',
     reasons: [
-      { kind: 'verified', source: 'deep_analysis', summary: 'Open, unassigned, no linked PRs, CONTRIBUTING and license present.' },
+      { kind: 'verified', source: 'deep_analysis', summary: 'Open, unassigned, no duplicate PRs, CONTRIBUTING and license verified.' },
     ],
   },
   checks: {
@@ -210,10 +196,19 @@ function mockFetch(routes) {
     for (const [matcher, handler] of routes) {
       if (typeof matcher === 'string' ? path.includes(matcher) : matcher.test(path)) {
         const result = typeof handler === 'function' ? await handler(path, opts) : handler
+        const status = result && result.__status ? result.__status : 200
+        const payload = result && result.__body !== undefined ? result.__body : result
+        const rawHeaders = (result && result.__headers) || {}
+        const lowerHeaders = Object.fromEntries(
+          Object.entries(rawHeaders).map(([k, v]) => [k.toLowerCase(), v]),
+        )
         return {
-          ok: true,
-          status: 200,
-          text: async () => JSON.stringify(result),
+          ok: status >= 200 && status < 300,
+          status,
+          headers: {
+            get: (name) => lowerHeaders[String(name || '').toLowerCase()] ?? null,
+          },
+          text: async () => JSON.stringify(payload),
         }
       }
     }
@@ -227,6 +222,9 @@ function mockFetch(routes) {
 
 afterEach(() => {
   vi.restoreAllMocks()
+  clearCsrfCache()
+  localStorage.clear()
+  document.documentElement.classList.remove('dark')
 })
 
 describe('helpers', () => {
@@ -251,413 +249,597 @@ describe('helpers', () => {
   })
 })
 
-describe('OpenSource Radar UI', () => {
-  it('renders Google Sign-In landing page with setup details and allows entering Public Discovery Demo', async () => {
-    const discoverCalls = []
+describe('OpenSource Radar V4 Auth & UI', () => {
+  it('blocks dashboard when unauthenticated, handles login validation, registration checks, forgot password, and theme persistence', async () => {
+    let authed = false
+    const authHeadersSeen = []
     mockFetch([
-      ['/api/health', MOCK_HEALTH_NO_OAUTH],
-      ['/api/catalog', MOCK_CATALOG],
-      ['/api/me', { authenticated: false, connected: false, github_connected: false }],
-      ['/api/saved', []],
+      ['/api/health', MOCK_HEALTH_DEFAULT],
       [
-        '/api/discover',
-        (path) => {
-          discoverCalls.push(path)
+        '/api/me',
+        () => ({
+          authenticated: authed,
+          csrf_token: 'csrf-tok-123',
+          provider: authed ? 'email' : null,
+          name: authed ? 'Pranav' : null,
+          email: authed ? 'pranav@gmail.com' : null,
+          email_verified: authed,
+          has_password: authed,
+          google_linked: false,
+          github_connected: false,
+        }),
+      ],
+      ['/api/catalog', MOCK_CATALOG],
+      ['/api/saved', []],
+      ['/api/discover', { items: [MOCK_ISSUE], total: 1 }],
+      [
+        '/api/auth/register',
+        (p, opts) => {
+          authHeadersSeen.push(opts?.headers?.['X-CSRF-Token'])
           return {
-            items: [MOCK_ISSUE],
-            total: 1,
-            filtered_automated: 1,
-            filtered_stale_or_risky: 0,
-            note: '',
-            query: 'is:issue',
+            ok: true,
+            email_sent: false,
+            email_delivery: false,
+            message: 'Account created, awaiting email verification. SMTP not configured.',
           }
         },
+      ],
+      [
+        '/api/auth/login',
+        (p, opts) => {
+          authHeadersSeen.push(opts?.headers?.['X-CSRF-Token'])
+          const body = JSON.parse(opts.body)
+          if (body.password === 'WrongPass9!') {
+            return { __status: 401, __body: { detail: 'Invalid email or password.' } }
+          }
+          authed = true
+          return { ok: true, authenticated: true }
+        },
+      ],
+      [
+        '/api/auth/forgot-password',
+        () => ({ __status: 503, __body: { detail: 'SMTP email delivery is not configured in backend/.env.' } }),
       ],
     ])
 
     render(<App />)
 
     await waitFor(() => {
-      expect(screen.getByText('Google Sign-In Setup Required')).toBeInTheDocument()
+      expect(screen.getByRole('heading', { name: /OpenSource Radar/i })).toBeInTheDocument()
     })
-    expect(screen.getByRole('button', { name: /Sign in with Google \(Not Configured\)/i })).toBeDisabled()
-    expect(screen.getByText('http://localhost:8000/api/auth/google/callback')).toBeInTheDocument()
-    expect(screen.getByText('GOOGLE_CLIENT_ID')).toBeInTheDocument()
+    // Dashboard tabs are NOT accessible before sign in
+    expect(screen.queryByRole('navigation', { name: /Primary navigation/i })).not.toBeInTheDocument()
 
-    // Enter Public Discovery Demo
-    fireEvent.click(screen.getByRole('button', { name: /Continue with Public Discovery Demo/i }))
+    // Show/hide password toggle works
+    const pwInput = screen.getByLabelText(/^Password$/i)
+    expect(pwInput).toHaveAttribute('type', 'password')
+    fireEvent.click(screen.getByRole('button', { name: /Show password/i }))
+    expect(pwInput).toHaveAttribute('type', 'text')
+
+    // Theme toggle persists light -> dark
+    expect(document.documentElement.classList.contains('dark')).toBe(false)
+    fireEvent.click(screen.getByRole('button', { name: /Switch to dark theme/i }))
+    expect(document.documentElement.classList.contains('dark')).toBe(true)
+    expect(localStorage.getItem('radar-theme')).toBe('dark')
+
+    // Google OAuth shows honest unavailable state cleanly without env clutter on Login screen
+    expect(screen.getByRole('button', { name: /Continue with Google \(Unavailable\)/i })).toBeDisabled()
+    expect(screen.queryByText(/GOOGLE_CLIENT_ID/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/RESEND_API_KEY/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/SMTP_HOST/i)).not.toBeInTheDocument()
+
+    // Create Account validation: mismatch rejected client-side, valid submits to /api/auth/register
+    fireEvent.click(screen.getByRole('button', { name: /Create Account/i }))
+    expect(screen.getByText(/never enter your actual Google password/i)).toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText(/Full name/i), { target: { value: 'Pranav' } })
+    fireEvent.change(screen.getByLabelText(/Email address/i), { target: { value: 'pranav@gmail.com' } })
+    fireEvent.change(screen.getByLabelText(/Create Radar password/i), { target: { value: 'StrongPass9!' } })
+    fireEvent.change(screen.getByLabelText(/^Confirm password$/i), { target: { value: 'Mismatch9!' } })
+    fireEvent.click(screen.getByRole('button', { name: /Create Account/i }))
+    expect(screen.getByText(/Passwords do not match/i)).toBeInTheDocument()
+
+    fireEvent.change(screen.getByLabelText(/^Confirm password$/i), { target: { value: 'StrongPass9!' } })
+    fireEvent.click(screen.getByRole('button', { name: /Create Account/i }))
+    await waitFor(() => {
+      expect(screen.getByText(/SMTP not configured/i)).toBeInTheDocument()
+    })
+
+    // Back to Sign In -> check Forgot Password -> Sign In valid credentials
+    fireEvent.click(screen.getByRole('button', { name: /Sign In/i }))
+    fireEvent.click(screen.getByRole('button', { name: /Forgot password\?/i }))
+    fireEvent.change(screen.getByLabelText(/Account email address/i), { target: { value: 'pranav@gmail.com' } })
+    fireEvent.click(screen.getByRole('button', { name: /Send Reset Link/i }))
+    await waitFor(() => {
+      expect(screen.getByText(/SMTP email delivery is not configured/i)).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: /Back to Sign In/i }))
+    fireEvent.change(screen.getByLabelText(/Email address/i), { target: { value: 'pranav@gmail.com' } })
+    fireEvent.change(screen.getByLabelText(/^Password$/i), { target: { value: 'WrongPass9!' } })
+    fireEvent.click(screen.getByRole('button', { name: /^Sign In$/i }))
+    await waitFor(() => {
+      expect(screen.getByText(/Invalid email or password/i)).toBeInTheDocument()
+    })
+
+    fireEvent.change(screen.getByLabelText(/^Password$/i), { target: { value: 'StrongPass9!' } })
+    fireEvent.click(screen.getByRole('button', { name: /^Sign In$/i }))
 
     await waitFor(() => {
-      expect(screen.getByText('Improve ORM error message')).toBeInTheDocument()
+      expect(screen.getByText(/Welcome back, Pranav/i)).toBeInTheDocument()
+      expect(screen.getByText('80/100')).toBeInTheDocument()
+      expect(screen.getByText('Needs Review')).toBeInTheDocument()
     })
-
-    // Shows heuristic score vs conservative Needs Review eligibility pill
-    expect(screen.getByText('Heuristic 80')).toBeInTheDocument()
-    expect(screen.getByText('Needs Review (Heuristic Only)')).toBeInTheDocument()
-    expect(screen.getByText(/Duplicates & Policy: Not Checked/i)).toBeInTheDocument()
-    expect(screen.getByText(/Maintainer Approval: Unverified/i)).toBeInTheDocument()
-
-    fireEvent.click(screen.getByRole('button', { name: /Score breakdown/i }))
-    expect(screen.getByText(/Maintainer label 'good first issue' present/i)).toBeInTheDocument()
-
-    fireEvent.change(screen.getByLabelText(/Sort/i), { target: { value: 'comments_asc' } })
-    fireEvent.click(screen.getByLabelText(/Hide Stale/i))
-    await waitFor(() => {
-      expect(discoverCalls.some((u) => u.includes('sort_by=comments_asc') && u.includes('hide_stale=true'))).toBe(true)
-    })
+    expect(authHeadersSeen.every((h) => h === 'csrf-tok-123')).toBe(true)
   })
 
-  it('shows authenticated Google account, optional GitHub dashboard overview, and disconnect flow', async () => {
+  it('prevents stale Explore results on General->GSoC switch and shows GSoC 2027 guard', async () => {
+    let resolveGeneral
     mockFetch([
-      ['/api/health', { ...MOCK_HEALTH_NO_OAUTH, google_oauth: true, github_oauth: true }],
+      ['/api/health', MOCK_HEALTH_DEFAULT],
       ['/api/catalog', MOCK_CATALOG],
       [
         '/api/me',
         {
           authenticated: true,
+          csrf_token: 'csrf-2',
           provider: 'google',
-          sub: 'sub-pranav-123',
           name: 'Pranav',
-          email: 'pranav@example.com',
+          email: 'pranav@gmail.com',
           email_verified: true,
-          github_connected: true,
-          connected: true,
-          login: 'pranav-gh',
-          github: { login: 'pranav-gh', public_repos: 2 },
+          google_linked: true,
+          github_connected: false,
         },
       ],
-      ['/api/saved', []],
-      ['/api/discover', { items: [MOCK_ISSUE], total: 1, filtered_automated: 0, note: '', query: '' }],
-      [
-        '/api/github/overview',
-        {
-          google_authenticated: true,
-          github_connected: true,
-          profile: { login: 'pranav-gh', name: 'Pranav', public_repos: 2, followers: 5 },
-          languages: ['Python'],
-          repos: [
-            {
-              full_name: 'pranav-gh/demo',
-              name: 'demo',
-              html_url: 'https://github.com/pranav-gh/demo',
-              language: 'Python',
-              stars: 3,
-              open_issues: 1,
-            },
-          ],
-          prs: [
-            {
-              repo: 'django/django',
-              number: 91,
-              title: 'Fix typo in docs',
-              url: 'https://github.com/django/django/pull/91',
-              state: 'merged',
-              updated: '2026-12-20T00:00:00Z',
-            },
-          ],
-          counts: { open: 0, merged: 1, closed: 0 },
-          opportunities: [MOCK_ISSUE],
-          opportunities_note: 'Filtered for Python based on your public repositories.',
-        },
-      ],
-      ['/api/auth/github/disconnect', { ok: true, github_connected: false }],
-    ])
-
-    render(<App />)
-
-    // Authenticated Google user skips LoginView directly into app
-    await waitFor(() => expect(screen.getByText('Pranav')).toBeInTheDocument())
-    expect(screen.getByText('@pranav-gh')).toBeInTheDocument()
-
-    // Open PRs & Reviews tab -> shows verified profile, public repos, PRs, and opportunities
-    fireEvent.click(screen.getByRole('button', { name: /PRs & Reviews/i }))
-    await waitFor(() => {
-      expect(screen.getByText('pranav-gh/demo'.split('/')[1])).toBeInTheDocument()
-      expect(screen.getByText('Fix typo in docs')).toBeInTheDocument()
-      expect(screen.getByText('Suitable Contribution Opportunities')).toBeInTheDocument()
-    })
-
-    // Open Account tab -> verify Google Owner ID and disconnect GitHub cleanly
-    fireEvent.click(screen.getByRole('button', { name: /Account/i }))
-    await waitFor(() => expect(screen.getByText(/Owner ID: google:sub-pranav-123/i)).toBeInTheDocument())
-    fireEvent.click(screen.getByRole('button', { name: /Disconnect GitHub/i }))
-    await waitFor(() => {
-      expect(screen.getByRole('link', { name: /Link GitHub Account \(Read-Only\)/i })).toBeInTheDocument()
-    })
-  })
-
-  it('clears stale General results immediately when switching to GSoC and ignores out-of-order responses', async () => {
-    let resolveGeneral
-    let resolveGsoc
-
-    mockFetch([
-      ['/api/health', MOCK_HEALTH_NO_OAUTH],
-      ['/api/catalog', MOCK_CATALOG],
-      ['/api/me', { authenticated: false, connected: false, github_connected: false }],
       ['/api/saved', []],
       [
         '/api/discover',
         (path) => {
+          if (path.includes('year=2027')) {
+            return { items: [], total: 0, note: 'No verified organizations in the curated dataset for 2027.' }
+          }
           if (path.includes('mode=gsoc')) {
-            return new Promise((res) => {
-              resolveGsoc = res
+            return { items: [MOCK_ISSUE, MOCK_ORG_ONLY_ISSUE], total: 2 }
+          }
+          if (path.includes('language=TypeScript')) {
+            return new Promise((resolve) => {
+              resolveGeneral = resolve
             })
           }
-          if (path.includes('q=slow')) {
-            return new Promise((res) => {
-              resolveGeneral = res
-            })
-          }
-          return { items: [MOCK_ISSUE], total: 1, filtered_automated: 0, note: '', query: '' }
+          return { items: [MOCK_ISSUE], total: 1 }
         },
       ],
     ])
 
     render(<App />)
-
-    await waitFor(() => expect(screen.getByRole('button', { name: /Continue with Public Discovery Demo/i })).toBeInTheDocument())
-    fireEvent.click(screen.getByRole('button', { name: /Continue with Public Discovery Demo/i }))
-
-    await waitFor(() => expect(screen.getByText('Improve ORM error message')).toBeInTheDocument())
-
-    fireEvent.change(screen.getByLabelText(/Keyword/i), { target: { value: 'slow' } })
-    fireEvent.click(screen.getByRole('button', { name: /Search Issues/i }))
-    fireEvent.click(screen.getByRole('button', { name: /GSoC Curated Orgs/i }))
-
-    expect(screen.queryByText('Improve ORM error message')).not.toBeInTheDocument()
-    expect(screen.getByText(/Searching GSoC 2026 verified organization namespaces/i)).toBeInTheDocument()
-
-    resolveGsoc({
-      items: [MOCK_ORG_ONLY_ISSUE, MOCK_ISSUE],
-      total: 2,
-      filtered_automated: 0,
-      note: '',
-      query: '',
+    await waitFor(() => {
+      expect(screen.getByText(/Welcome back, Pranav/i)).toBeInTheDocument()
     })
+
+    fireEvent.click(screen.getByRole('button', { name: /^Explore$/i }))
+    await waitFor(() => {
+      expect(screen.getByText('Improve ORM error message')).toBeInTheDocument()
+    })
+
+    // Trigger slow General request, then immediately switch to GSoC
+    fireEvent.change(screen.getByLabelText(/Language/i), { target: { value: 'TypeScript' } })
+    fireEvent.click(screen.getByRole('button', { name: /GSoC Organizations/i }))
 
     await waitFor(() => {
       expect(screen.getByText('Support Arrow stream export')).toBeInTheDocument()
-      expect(screen.getByRole('link', { name: /Org Repo Only \(apache\)/i })).toBeInTheDocument()
-      expect(screen.getByRole('link', { name: /GSoC 2026 Project Repo/i })).toBeInTheDocument()
     })
+    expect(screen.getByText(/GSoC 2026 Project Repo/i)).toBeInTheDocument()
+    expect(screen.getByText(/Org Repo \(apache\)/i)).toBeInTheDocument()
 
+    // Late stale response must not clobber current GSoC results
     resolveGeneral({
-      items: [{ ...MOCK_ISSUE, id: 9999, title: 'Stale general issue should never render' }],
+      items: [{ ...MOCK_ISSUE, id: 999, repo: 'stale/repo', title: 'Stale issue' }],
       total: 1,
-      filtered_automated: 0,
-      note: '',
-      query: '',
     })
+    await Promise.resolve()
+    expect(screen.queryByText('Stale issue')).not.toBeInTheDocument()
 
-    await new Promise((r) => setTimeout(r, 20))
-    expect(screen.queryByText('Stale general issue should never render')).not.toBeInTheDocument()
-    expect(screen.getByText('Support Arrow stream export')).toBeInTheDocument()
+    // Switch GSoC year -> 2027 empty guard
+    fireEvent.change(screen.getByLabelText(/GSoC Year/i), { target: { value: '2027' } })
+    await waitFor(() => {
+      expect(screen.getByText(/No verified organizations in the curated dataset for 2027/i)).toBeInTheDocument()
+    })
   })
 
-  it('suggests source/test files, validates manual paths, drafts unexecuted patch, tracks readiness evidence, and persists saved pipeline stage', async () => {
-    let savedList = [MOCK_ISSUE]
+  it('runs Workspace analysis, expandable risk/AI/readiness sections, path validation, and My Contributions + Settings', async () => {
+    let savedList = []
+    let savedPlan = null
     mockFetch([
-      ['/api/health', { ...MOCK_HEALTH_NO_OAUTH, google_oauth: true, github_oauth: true }],
+      ['/api/health', { ...MOCK_HEALTH_DEFAULT, google_oauth: true, github_oauth: true }],
       ['/api/catalog', MOCK_CATALOG],
-      ['/api/me', { authenticated: false, connected: false, github_connected: false }],
       [
-        '/api/saved/501/stage',
-        (_, opts) => {
-          const body = JSON.parse(opts.body)
-          savedList = savedList.map((item) =>
-            item.id === 501 ? { ...item, stage: body.stage, stage_updated_at: '2026-12-25T00:00:00Z' } : item,
-          )
-          return savedList[0]
+        '/api/me',
+        {
+          authenticated: true,
+          csrf_token: 'csrf-3',
+          provider: 'email',
+          name: 'Pranav',
+          email: 'pranav@gmail.com',
+          email_verified: true,
+          google_linked: false,
+          has_password: true,
+          github_connected: true,
+          github: { login: 'pranav-dev', public_repos: 3 },
+          login: 'pranav-dev',
         },
       ],
-      ['/api/saved', () => savedList],
-      ['/api/discover', { items: [MOCK_ISSUE], total: 1, filtered_automated: 0, note: '', query: '' }],
+      ['/api/discover', { items: [MOCK_ISSUE], total: 1 }],
       ['/api/analyze/django/django/501', MOCK_ANALYSIS],
-      ['/api/plans/django/django/501', { found: false, plan: null }],
+      ['/api/contributions/public', { mode: 'public_lookup', authenticated: false, username: 'octocat', counts: { open: 1, merged: 0, closed: 0 }, total: 1, items: [] }],
+      ['/api/contributions', { connected: true, login: 'pranav-dev', counts: { open: 1, merged: 2, closed: 0 }, total: 3, items: [] }],
+      [
+        '/api/github/overview',
+        {
+          github_connected: true,
+          profile: { login: 'pranav-dev', public_repos: 3 },
+          repos: [{ full_name: 'pranav-dev/demo', name: 'demo', html_url: 'https://github.com/pranav-dev/demo', language: 'Python', stars: 4 }],
+          prs: [
+            { repo: 'wagtail/wagtail', number: 12000, title: 'Fix docs link', url: 'https://github.com/wagtail/wagtail/pull/12000', state: 'merged', updated: '2026-12-20T00:00:00Z' },
+          ],
+          counts: { open: 0, merged: 1, closed: 0 },
+          opportunities: [MOCK_ISSUE],
+        },
+      ],
+      [
+        '/api/reviews/wagtail/wagtail/12000',
+        {
+          repo: 'wagtail/wagtail',
+          number: 12000,
+          title: 'Fix docs link',
+          url: 'https://github.com/wagtail/wagtail/pull/12000',
+          state: 'merged',
+          additions: 5,
+          deletions: 2,
+          changed_files: 1,
+          reviews: [{ author: 'maintainer', state: 'APPROVED', body: 'Looks clean!' }],
+          review_comments: [],
+          issue_comments: [],
+        },
+      ],
+      [
+        '/api/saved',
+        (p, opts) => {
+          if (opts?.method === 'POST') {
+            savedList = [JSON.parse(opts.body)]
+            return savedList[0]
+          }
+          if (opts?.method === 'PATCH') {
+            const st = JSON.parse(opts.body).stage
+            savedList = savedList.map((s) => ({ ...s, stage: st }))
+            return savedList[0]
+          }
+          if (opts?.method === 'DELETE') {
+            savedList = []
+            return { deleted: true }
+          }
+          return savedList
+        },
+      ],
+      [
+        '/api/plans/django/django/501',
+        (p, opts) => {
+          if (opts?.method === 'POST') {
+            savedPlan = JSON.parse(opts.body)
+            return savedPlan
+          }
+          return { found: Boolean(savedPlan), plan: savedPlan }
+        },
+      ],
       [
         '/api/plan',
         {
           mode: 'checklist',
-          plan: '## Grounded Implementation Plan',
-          test_plan: 'Run tests/queries/test_query.py',
-          risk_notes: ['Verify maintainer AI policy'],
-          draft_patch: '# UNEXECUTED DRAFT PATCH PROPOSAL ONLY\n--- a/django/db/models/query.py',
-          patch_status: 'unexecuted_draft_only',
+          plan: '1. Fix ORM error\n2. Add regression test',
+          test_plan: 'pytest tests/queries/test_query.py',
+          risk_notes: ['Maintainer approval unverified'],
+          draft_patch: '# UNEXECUTED DRAFT\n--- a/django/db/models/query.py',
         },
       ],
       [
         '/api/readiness',
-        (_, opts) => {
+        (p, opts) => {
           const body = JSON.parse(opts.body)
-          const keys = ['policy', 'duplicate_checked', 'tests', 'lint', 'diff_reviewed', 'focused']
-          const allReady = keys.every((k) => Boolean(body[k]))
-          const evCount = keys.filter(
-            (k) => Boolean(body[k]) && Boolean(body.evidence?.[k]?.note?.trim()),
-          ).length
-          return {
-            score: allReady ? 100 : 0,
-            ready: allReady,
-            basis: 'Self-reported checklist with contributor evidence notes.',
-            missing: [],
-            evidence_count: evCount,
-          }
+          const done = ['policy', 'duplicate_checked', 'tests', 'lint', 'diff_reviewed', 'focused'].every((k) => body[k])
+          return { score: done ? 100 : 20, ready: done, missing: done ? [] : ['tests'] }
         },
       ],
       [
         '/api/compare-url',
         {
-          compare_url: 'https://github.com/django/django/compare/main...pranav:fix/issue-501?expand=1',
-          repo: 'django/django',
-          base: 'main',
-          head: 'pranav:fix/issue-501',
+          compare_url: 'https://github.com/django/django/compare/main...pranav-dev:fix/issue-501?expand=1',
           auto_submitted: false,
           requires_human_action: true,
-          notice: 'Manual review required.',
+          notice: 'Review your diff on GitHub manually.',
         },
       ],
+      ['/api/auth/github/disconnect', { ok: true, github_connected: false }],
+      ['/api/auth/logout', { ok: true }],
     ])
 
     render(<App />)
-
-    await waitFor(() => expect(screen.getByRole('button', { name: /Continue with Public Discovery Demo/i })).toBeInTheDocument())
-    fireEvent.click(screen.getByRole('button', { name: /Continue with Public Discovery Demo/i }))
-
-    fireEvent.click(screen.getByRole('button', { name: /Saved/i }))
-    await waitFor(() => expect(screen.getByText('Saved Issues & Contribution Pipeline')).toBeInTheDocument())
-    fireEvent.change(screen.getByLabelText(/Pipeline stage for django\/django#501/i), {
-      target: { value: 'testing' },
+    await waitFor(() => {
+      expect(screen.getByText('Merged Pull Requests')).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: /^Save$/i })).toBeInTheDocument()
     })
-    await waitFor(() => expect(screen.getByText(/Testing \(1\)/i)).toBeInTheDocument())
 
-    fireEvent.click(screen.getByRole('button', { name: /Open Workspace/i }))
-    await waitFor(() => expect(screen.getByText('django/db/models/query.py')).toBeInTheDocument())
-    expect(screen.getByText(/Contribution Eligibility: Potentially Eligible/i)).toBeInTheDocument()
-    expect(screen.getByText('tests/queries/test_query.py')).toBeInTheDocument()
-
-    fireEvent.change(screen.getByLabelText(/Manual repository file path override/i), {
-      target: { value: '../secret.txt' },
-    })
-    fireEvent.click(screen.getByRole('button', { name: /Add Path/i }))
-    expect(screen.getByText(/cannot contain empty segments/i)).toBeInTheDocument()
-
-    fireEvent.click(screen.getAllByRole('button', { name: /^Select$/i })[0])
-    fireEvent.click(screen.getByLabelText(/I have reviewed the repository/i))
-    fireEvent.click(screen.getByLabelText(/Include optional unexecuted candidate draft patch proposal/i))
-    fireEvent.click(screen.getByRole('button', { name: /Run Assisted Plan/i }))
+    // Save & open issue in Workspace
+    fireEvent.click(screen.getByRole('button', { name: /^Save$/i }))
+    await waitFor(() => expect(savedList).toHaveLength(1))
+    fireEvent.click(screen.getByRole('button', { name: /Open in Workspace/i }))
 
     await waitFor(() => {
-      expect(screen.getByRole('textbox', { name: /Unexecuted candidate draft patch/i })).toHaveValue(
-        '# UNEXECUTED DRAFT PATCH PROPOSAL ONLY\n--- a/django/db/models/query.py',
-      )
+      expect(screen.getByText('Score 80/100')).toBeInTheDocument()
+    })
+    expect(screen.getByText('Potentially Eligible')).toBeInTheDocument()
+
+    // Rejects unsafe path traversal
+    fireEvent.change(screen.getByPlaceholderText(/Add file path/i), { target: { value: '../secret.py' } })
+    fireEvent.click(screen.getByRole('button', { name: /^Add$/i }))
+    expect(screen.getByText(/cannot contain empty segments/i)).toBeInTheDocument()
+
+    // Generate AI/checklist plan & draft patch
+    fireEvent.click(screen.getByLabelText(/I reviewed the repository guidelines/i))
+    fireEvent.click(screen.getByLabelText(/Include an optional unexecuted candidate patch draft/i))
+    fireEvent.click(screen.getByRole('button', { name: /Generate Assisted Plan/i }))
+    await waitFor(() => {
+      expect(screen.getByText(/UNEXECUTED DRAFT ONLY/i)).toBeInTheDocument()
     })
 
-    fireEvent.change(screen.getByLabelText(/Your GitHub Username/i), { target: { value: 'pranav' } })
-    const checklistLabels = [
+    // Complete Readiness checklist + explicit human approval -> Compare URL
+    for (const label of [
       /Maintainer guidelines/i,
       /Verified no conflicting/i,
       /Local regression/i,
       /Project lint/i,
       /Reviewed complete git diff/i,
       /Changes are minimal/i,
-    ]
-    for (const label of checklistLabels) {
-      fireEvent.click(screen.getByRole('checkbox', { name: label }))
+    ]) {
+      fireEvent.click(screen.getByLabelText(label))
     }
-    fireEvent.change(screen.getByLabelText(/Evidence note for Local regression/i), {
-      target: { value: 'pytest -k query -> 4 passed' },
-    })
-
+    fireEvent.click(screen.getByLabelText(/I reviewed all changes locally/i))
+    fireEvent.click(screen.getByRole('button', { name: /Generate GitHub Compare URL/i }))
     await waitFor(() => {
-      expect(screen.getByText('100% Ready')).toBeInTheDocument()
-      expect(screen.getByText('1/6 with evidence')).toBeInTheDocument()
-    })
-
-    const generateBtn = screen.getByRole('button', { name: /Generate Reviewed GitHub Compare URL/i })
-    expect(generateBtn).toBeDisabled()
-    fireEvent.click(screen.getByLabelText(/I explicitly confirm I have reviewed my diff/i))
-    expect(generateBtn).not.toBeDisabled()
-
-    fireEvent.click(generateBtn)
-    await waitFor(() =>
       expect(screen.getByRole('link', { name: /Open GitHub Compare/i })).toHaveAttribute(
         'href',
-        'https://github.com/django/django/compare/main...pranav:fix/issue-501?expand=1',
-      ),
+        'https://github.com/django/django/compare/main...pranav-dev:fix/issue-501?expand=1',
+      )
+    })
+
+    // Save workspace plan
+    fireEvent.click(screen.getByRole('button', { name: /Save Progress/i }))
+    await waitFor(() => {
+      expect(screen.getByText(/Workspace saved/i)).toBeInTheDocument()
+    })
+
+    // Check My Contributions: Saved pipeline, connected PRs & Feedback Inspector
+    fireEvent.click(screen.getByRole('button', { name: /My Contributions/i }))
+    await waitFor(() => {
+      expect(screen.getByText('wagtail/wagtail#12000')).toBeInTheDocument()
+    })
+    fireEvent.click(screen.getByRole('button', { name: /Inspect Feedback/i }))
+    await waitFor(() => {
+      expect(screen.getByText(/Looks clean!/i)).toBeInTheDocument()
+    })
+
+    // Check Settings: explicit Google Link available + public.radar_users status + GitHub Disconnect + Sign Out
+    fireEvent.click(screen.getByRole('button', { name: /Settings/i }))
+    expect(screen.getByText(/public\.radar_users/i)).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: /Link Google Account/i })).toHaveAttribute(
+      'href',
+      '/api/auth/google?intent=link',
     )
+    fireEvent.click(screen.getByRole('button', { name: /^Disconnect$/i }))
+    await waitFor(() => {
+      expect(screen.getByRole('link', { name: /Connect GitHub/i })).toBeInTheDocument()
+    })
+
+    // Sign Out returns strictly to Login screen
+    fireEvent.click(screen.getAllByRole('button', { name: /Sign Out/i })[0])
+    await waitFor(() => {
+      expect(screen.getByLabelText(/^Password$/i)).toBeInTheDocument()
+    })
   })
 
-  it('supports read-only public username PR lookup and PR review feedback inspection when not signed in', async () => {
+  it('handles verify_token and reset_token URL params, public PR lookup, and system dark theme preference', async () => {
+    window.history.replaceState({}, '', '/?verify_token=ver-tok-123')
+    window.matchMedia = vi.fn().mockImplementation((q) => ({
+      matches: q === '(prefers-color-scheme: dark)',
+      media: q,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }))
+
     mockFetch([
-      ['/api/health', MOCK_HEALTH_NO_OAUTH],
+      ['/api/health', MOCK_HEALTH_DEFAULT],
+      ['/api/me', { authenticated: false, csrf_token: 'csrf-4' }],
+      ['/api/auth/verify-email', { ok: true, message: 'Email verified. You can now sign in.' }],
+      ['/api/auth/reset-password', { ok: true, message: 'Password updated cleanly.' }],
+    ])
+
+    const { unmount } = render(<App />)
+    await waitFor(() => {
+      expect(screen.getByText(/Email verified\. You can now sign in\./i)).toBeInTheDocument()
+    })
+    // Respects prefers-color-scheme: dark initially when localStorage unset
+    expect(document.documentElement.classList.contains('dark')).toBe(true)
+    unmount()
+
+    // Test reset_token landing flow -> reset password submits cleanly
+    localStorage.clear()
+    window.history.replaceState({}, '', '/?reset_token=rst-tok-456')
+    render(<App />)
+    await waitFor(() => {
+      expect(screen.getByLabelText(/^New password$/i)).toBeInTheDocument()
+    })
+    fireEvent.change(screen.getByLabelText(/^New password$/i), { target: { value: 'BrandNew9!' } })
+    fireEvent.change(screen.getByLabelText(/^Confirm new password$/i), { target: { value: 'BrandNew9!' } })
+    fireEvent.click(screen.getByRole('button', { name: /Save New Password/i }))
+    await waitFor(() => {
+      expect(screen.getByText(/Password updated cleanly\./i)).toBeInTheDocument()
+    })
+    expect(screen.getByRole('button', { name: /^Sign In$/i })).toBeInTheDocument()
+  })
+
+  it('performs read-only public PR lookup inside My Contributions cleanly', async () => {
+    mockFetch([
+      ['/api/health', MOCK_HEALTH_DEFAULT],
       ['/api/catalog', MOCK_CATALOG],
-      ['/api/me', { authenticated: false, connected: false, github_connected: false }],
+      [
+        '/api/me',
+        {
+          authenticated: true,
+          csrf_token: 'csrf-5',
+          provider: 'email',
+          name: 'Pranav',
+          email: 'pranav@gmail.com',
+          email_verified: true,
+          github_connected: false,
+        },
+      ],
       ['/api/saved', []],
-      ['/api/discover', { items: [], total: 0, filtered_automated: 0, note: '', query: '' }],
+      ['/api/discover', { items: [], total: 0 }],
       [
         '/api/contributions/public',
         {
           mode: 'public_lookup',
           authenticated: false,
           username: 'octocat',
-          note: 'Read-only public GitHub PR search for @octocat. Does not authenticate or verify account ownership.',
-          counts: { open: 0, merged: 1, closed: 0 },
-          total: 1,
+          counts: { open: 1, merged: 2, closed: 0 },
+          total: 3,
           items: [
-            {
-              repo: 'wagtail/wagtail',
-              number: 44,
-              title: 'Fix accessibility contrast',
-              url: 'https://github.com/wagtail/wagtail/pull/44',
-              state: 'merged',
-              updated: '2026-12-22T00:00:00Z',
-            },
+            { repo: 'octocat/Hello-World', number: 42, title: 'Fix typo', url: 'https://github.com/octocat/Hello-World/pull/42', state: 'merged', updated: '2026-12-20T00:00:00Z' },
           ],
-        },
-      ],
-      ['/api/contributions', { connected: false, items: [] }],
-      [
-        '/api/reviews/wagtail/wagtail/44',
-        {
-          repo: 'wagtail/wagtail',
-          number: 44,
-          title: 'Fix accessibility contrast',
-          url: 'https://github.com/wagtail/wagtail/pull/44',
-          author: 'octocat',
-          draft: false,
-          additions: 10,
-          deletions: 2,
-          changed_files: 1,
-          state: 'open',
-          reviews: [{ author: 'reviewer', state: 'CHANGES_REQUESTED', body: 'Add aria-label' }],
-          review_comments: [{ author: 'reviewer', path: 'ui.tsx', line: 12, body: 'Needs label' }],
-          issue_comments: [],
         },
       ],
     ])
 
     render(<App />)
-
-    await waitFor(() => expect(screen.getByRole('button', { name: /Continue with Public Discovery Demo/i })).toBeInTheDocument())
-    fireEvent.click(screen.getByRole('button', { name: /Continue with Public Discovery Demo/i }))
-
-    fireEvent.click(screen.getByRole('button', { name: /PRs & Reviews/i }))
-
-    await waitFor(() => expect(screen.getByText('Read-Only Public Username PR Lookup')).toBeInTheDocument())
-    expect(screen.getByRole('button', { name: /Link GitHub Account \(Google Sign-In Required\)/i })).toBeDisabled()
-
-    fireEvent.change(screen.getByLabelText(/Public GitHub username/i), { target: { value: 'octocat' } })
-    fireEvent.click(screen.getByRole('button', { name: /Lookup Public PRs/i }))
-
     await waitFor(() => {
-      expect(screen.getByText(/Read-only public GitHub PR search for @octocat/i)).toBeInTheDocument()
-      expect(screen.getByText('Fix accessibility contrast')).toBeInTheDocument()
+      expect(screen.getByText(/Welcome back, Pranav/i)).toBeInTheDocument()
     })
 
-    fireEvent.click(screen.getByRole('button', { name: /Inspect Feedback/i }))
+    fireEvent.click(screen.getByRole('button', { name: /My Contributions/i }))
+    fireEvent.change(screen.getByLabelText(/GitHub username for public lookup/i), { target: { value: 'octocat' } })
+    fireEvent.click(screen.getByRole('button', { name: /Lookup/i }))
 
     await waitFor(() => {
-      expect(screen.getByText('CHANGES_REQUESTED')).toBeInTheDocument()
-      expect(screen.getByText('Needs label')).toBeInTheDocument()
+      expect(screen.getByText('octocat/Hello-World#42')).toBeInTheDocument()
     })
+    expect(screen.getByText(/Unauthenticated read-only/i)).toBeInTheDocument()
+  })
+
+  it('recovers from lost Radar session on 401 and tab focus without logging out on upstream GitHub 401', async () => {
+    let authed = true
+    let overviewMode = 'github_401'
+    let meCalls = 0
+    const loginCsrfSeen = []
+
+    mockFetch([
+      ['/api/health', { ...MOCK_HEALTH_DEFAULT, email_delivery: true, email_provider: 'resend' }],
+      ['/api/catalog', MOCK_CATALOG],
+      [
+        '/api/me',
+        () => {
+          meCalls += 1
+          return {
+            authenticated: authed,
+            csrf_token: authed ? 'csrf-v5-initial' : 'csrf-v5-fresh',
+            provider: authed ? 'google' : null,
+            name: authed ? 'Pranav' : null,
+            email: authed ? 'pranav@gmail.com' : null,
+            email_verified: authed,
+            google_linked: authed,
+            github_connected: authed,
+            github: authed ? { login: 'pranav-dev', public_repos: 2 } : null,
+          }
+        },
+      ],
+      ['/api/saved', [MOCK_ISSUE]],
+      ['/api/discover', { items: [MOCK_ISSUE], total: 1 }],
+      [
+        '/api/github/overview',
+        () => {
+          if (overviewMode === 'github_401') {
+            return {
+              __status: 401,
+              __headers: { 'X-Radar-Auth-Error': 'github_token' },
+              __body: { detail: 'GitHub authorization failed. Disconnect and reconnect GitHub in Settings.' },
+            }
+          }
+          if (overviewMode === 'session_401') {
+            authed = false
+            return {
+              __status: 401,
+              __headers: { 'X-Radar-Auth-Error': 'session_expired' },
+              __body: { detail: 'Authentication required' },
+            }
+          }
+          return {
+            google_authenticated: true,
+            github_connected: true,
+            profile: { login: 'pranav-dev', public_repos: 2, followers: 1 },
+            repos: [],
+            prs: [],
+            counts: { open: 0, merged: 0, closed: 0 },
+            opportunities: [],
+          }
+        },
+      ],
+      [
+        '/api/auth/login',
+        (p, opts) => {
+          loginCsrfSeen.push(opts?.headers?.['X-CSRF-Token'])
+          authed = true
+          overviewMode = 'ok'
+          return { ok: true, authenticated: true }
+        },
+      ],
+    ])
+
+    render(<App />)
+    await waitFor(() => {
+      expect(screen.getByText(/Welcome back, Pranav/i)).toBeInTheDocument()
+    })
+
+    // 1. Upstream GitHub 401 shows actionable Settings CTA and keeps user signed in
+    fireEvent.click(screen.getByRole('button', { name: /My Contributions/i }))
+    await waitFor(() => {
+      expect(screen.getByText(/GitHub authorization failed/i)).toBeInTheDocument()
+    })
+    expect(screen.getByRole('button', { name: /Open Settings/i })).toBeInTheDocument()
+    expect(screen.getByRole('navigation', { name: /Primary navigation/i })).toBeInTheDocument()
+
+    // 2. Radar session_expired 401 clears local state, resets CSRF cache, and returns to Login
+    overviewMode = 'session_401'
+    fireEvent.click(screen.getByRole('button', { name: /Refresh GitHub data/i }))
+    await waitFor(() => {
+      expect(screen.getByLabelText(/^Password$/i)).toBeInTheDocument()
+    })
+    expect(screen.getByText(/Your session expired or ended\. Please sign in again\./i)).toBeInTheDocument()
+    expect(screen.queryByRole('navigation', { name: /Primary navigation/i })).not.toBeInTheDocument()
+
+    // Signing back in fetches a fresh CSRF token rather than reusing cleared cache
+    fireEvent.change(screen.getByLabelText(/Email address/i), { target: { value: 'pranav@gmail.com' } })
+    fireEvent.change(screen.getByLabelText(/^Password$/i), { target: { value: 'StrongPass9!' } })
+    fireEvent.click(screen.getByRole('button', { name: /^Sign In$/i }))
+    await waitFor(() => {
+      expect(screen.getByText(/Welcome back, Pranav/i)).toBeInTheDocument()
+    })
+    expect(loginCsrfSeen).toEqual(['csrf-v5-fresh'])
+
+    // 3. Tab focus revalidation clears stale authenticated UI when backend session ended externally
+    const baseNow = Date.now()
+    vi.spyOn(Date, 'now').mockReturnValue(baseNow + 10000)
+    authed = false
+    fireEvent(window, new Event('focus'))
+    await waitFor(() => {
+      expect(screen.getByLabelText(/^Password$/i)).toBeInTheDocument()
+    })
+    expect(screen.getByText(/Your session has expired\. Please sign in again\./i)).toBeInTheDocument()
+    expect(meCalls).toBeGreaterThanOrEqual(2)
   })
 })

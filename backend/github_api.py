@@ -1135,10 +1135,19 @@ async def discover(
         # GitHub search accepts multiple org qualifiers.
         parts.extend(f"org:{owner}" for owner in owners)
 
+    upstream_sort, upstream_order = {
+        "newest": ("created", "desc"),
+        "comments_asc": ("comments", "asc"),
+    }.get(sort_by, ("updated", "desc"))
     r = await gh(
         "/search/issues",
         token,
-        params={"q": " ".join(parts), "sort": "updated", "order": "desc", "per_page": 50},
+        params={
+            "q": " ".join(parts),
+            "sort": upstream_sort,
+            "order": upstream_order,
+            "per_page": 50,
+        },
     )
 
     raw_items = r.get("items", [])

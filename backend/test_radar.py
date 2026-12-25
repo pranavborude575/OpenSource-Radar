@@ -187,6 +187,42 @@ def test_discover_constructs_github_query_for_all_8_types(monkeypatch):
         assert res["items"][0]["gsoc"]["owner"] == "django"
 
 
+
+@pytest.mark.parametrize(
+    "sort_by,expected_number",
+    [("newest", 2), ("comments_asc", 3), ("updated", 1), ("score", 1)],
+)
+def test_discover_sorts_before_github_search_page(monkeypatch, sort_by, expected_number):
+    async def fake_gh(path, token=None, *, params):
+        assert path == "/search/issues"
+        assert "is:public" in params["q"]
+        assert params["per_page"] == 50
+        # Each upstream sort can surface an issue outside the other result pages.
+        number = {
+            ("updated", "desc"): 1,
+            ("created", "desc"): 2,
+            ("comments", "asc"): 3,
+        }[(params["sort"], params["order"])]
+        return {
+            "items": [
+                {
+                    "id": number,
+                    "number": number,
+                    "title": "Example issue",
+                    "updated_at": "2026-12-20T00:00:00Z",
+                    "repository_url": "https://api.github.com/repos/django/django",
+                    "html_url": f"https://github.com/django/django/issues/{number}",
+                }
+            ]
+        }
+
+    monkeypatch.setattr(github_api, "gh", fake_gh)
+    result = asyncio.run(
+        github_api.discover("All", "All", "All", "general", 2026, "", sort_by=sort_by)
+    )
+    assert [issue["number"] for issue in result["items"]] == [expected_number]
+
+
 def test_analyze_handles_none_fields_and_search_429_fallback(monkeypatch):
     clear_cache()
 

@@ -1,5 +1,9 @@
 # OpenSource Radar — AI Contribution Copilot
 
+**[Open Radar live](https://open-source-radar-flame.vercel.app/)**
+
+The hosted application runs on Vercel with a Render FastAPI backend and Supabase storage. Sign in with your own Radar or Google account, then optionally connect your own GitHub account for read-only contribution insights. The free Render instance may take around a minute to wake after inactivity. Email registration and recovery are limited until a verified sending domain is configured; Google sign-in is the recommended path.
+
 OpenSource Radar helps contributors find beginner-friendly open-source issues on GitHub, verify repository rules before writing code, prepare manual or AI-assisted implementation plans, and open a **human-reviewed GitHub Compare URL** to submit pull requests manually.
 
 ---

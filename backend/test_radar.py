@@ -1586,6 +1586,94 @@ def test_triage_eligibility_waiting_label_comments_and_agents_md(monkeypatch):
     assert any(r["source"] == "comments" for r in ana["eligibility"]["reasons"])
 
 
+@pytest.mark.parametrize(
+    "label",
+    [
+        "unclaimed",
+        "unblocked",
+        "not blocked",
+        "not claimed",
+        "not in progress",
+        "not on hold",
+        "un-blocked",
+        "un_claimed",
+    ],
+)
+def test_negated_blocking_label_collisions_do_not_penalize_or_block(label):
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    issue = {
+        "id": 3425,
+        "repository_url": "https://api.github.com/repos/example/project",
+        "number": 3425,
+        "title": "Synthetic label regression",
+        "html_url": "https://github.com/example/project/issues/3425",
+        "labels": [{"name": label}],
+        "assignees": [],
+        "comments": 0,
+        "created_at": now_iso,
+        "updated_at": now_iso,
+        "body": "Offline synthetic fixture",
+    }
+
+    summary = summarize(issue, 2026)
+
+    assert summary["score"] == 65
+    assert "blocked_label" not in summary["risk_flags"]
+    assert summary["eligibility"]["status"] == "needs_review"
+    assert not any(
+        reason.get("kind") == "blocker" and reason.get("source") == "label"
+        for reason in summary["eligibility"]["reasons"]
+    )
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "blocked",
+        "claimed",
+        "status:claimed",
+        "status/blocked",
+        "status blocked",
+        "status_blocked",
+        "status_claimed",
+        "status_in_progress",
+        "statusblocked",
+        "statusclaimed",
+        "in-progress",
+        "work-in-progress",
+        "WIP",
+        "on-hold",
+        "do-not-merge",
+        "not blocked; claimed",
+    ],
+)
+def test_actual_blocking_labels_still_penalize_and_block(label):
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    issue = {
+        "id": 3426,
+        "repository_url": "https://api.github.com/repos/example/project",
+        "number": 3426,
+        "title": "Synthetic label regression",
+        "html_url": "https://github.com/example/project/issues/3426",
+        "labels": [{"name": label}],
+        "assignees": [],
+        "comments": 0,
+        "created_at": now_iso,
+        "updated_at": now_iso,
+        "body": "Offline synthetic fixture",
+    }
+
+    summary = summarize(issue, 2026)
+
+    assert summary["score"] == 40
+    assert "blocked_label" in summary["risk_flags"]
+    assert summary["eligibility"]["status"] == "blocked"
+    assert any(
+        reason.get("kind") == "blocker" and reason.get("source") == "label"
+        for reason in summary["eligibility"]["reasons"]
+    )
+
+
 def test_private_internal_unknown_repo_blocked_before_content_and_gemini(tmp_path, monkeypatch):
     """Fail closed on private/internal/unknown repos even when privileged tokens exist."""
     clear_cache()

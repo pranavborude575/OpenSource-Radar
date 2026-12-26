@@ -1593,6 +1593,8 @@ def test_triage_eligibility_waiting_label_comments_and_agents_md(monkeypatch):
         "unblocked",
         "not blocked",
         "not claimed",
+        "not in progress",
+        "not on hold",
         "un-blocked",
         "un_claimed",
     ],

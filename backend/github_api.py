@@ -97,7 +97,8 @@ BLOCKED_LABELS_RE = re.compile(
 )
 
 NEGATED_BLOCKED_LABEL_RE = re.compile(
-    r"\b(?:un|not)[-_ ]+(?:blocked|claimed)\b",
+    r"\b(?:(?:un|not)[-_ ]+(?:blocked|claimed)|"
+    r"not[-_ ]+(?:on[-_ ]+hold|in[-_ ]+progress))\b",
     re.I,
 )
 

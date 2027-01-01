@@ -684,6 +684,77 @@ describe('OpenSource Radar V4 Auth & UI', () => {
     expect(screen.getByRole('button', { name: /^Sign In$/i })).toBeInTheDocument()
   })
 
+  it.each([false, true])('distinguishes public PR totals from recent lists (partial: %s)', async (partial) => {
+    const items = Array.from({ length: 30 }, (_, index) => ({
+      repo: 'demo/project', number: index + 1, title: `Change ${index + 1}`,
+      url: `https://github.com/demo/project/pull/${index + 1}`,
+      state: 'open', updated: '2026-12-20T00:00:00Z',
+    }))
+    const counts = { open: 33, merged: 19, closed: 5 }
+    mockFetch([
+      ['/api/health', MOCK_HEALTH_DEFAULT],
+      ['/api/catalog', MOCK_CATALOG],
+      ['/api/me', { authenticated: true, name: 'Demo', github_connected: true, github: { login: 'demo' } }],
+      ['/api/saved', []],
+      ['/api/discover', { items: [], total: 0 }],
+      ['/api/contributions', {
+        connected: true, items, total: 57, counts_partial: partial,
+        counts: partial ? { open: 30, merged: 0, closed: 0 } : counts,
+      }],
+      ['/api/github/overview', {
+        github_connected: true, profile: { login: 'demo' }, prs: items.slice(0, 20),
+        total: 57, counts_partial: partial,
+        counts: partial ? { open: 20, merged: 0, closed: 0 } : counts,
+      }],
+    ])
+    render(<App />)
+    expect(await screen.findByText(partial ? /Partial counts.*30/ : /All 57 public PRs/)).toBeInTheDocument()
+    expect(screen.getByText('Open Pull Requests').parentElement).toHaveTextContent(partial ? '30' : '33')
+    expect(screen.getByText('Merged Pull Requests').parentElement).toHaveTextContent(partial ? '0' : '19')
+
+    fireEvent.click(screen.getByRole('button', { name: /My Contributions/i }))
+    expect(await screen.findByText(/Showing 20 of 57 public PRs/)).toBeInTheDocument()
+    expect(screen.getByText('Merged').parentElement).toHaveTextContent(partial ? '0' : '19')
+    expect(screen.getByText('Closed without merge').parentElement).toHaveTextContent(partial ? '0' : '5')
+    expect(screen.queryAllByText(/Partial counts/)).toHaveLength(partial ? 1 : 0)
+    expect(screen.queryByText('demo/project#21')).not.toBeInTheDocument()
+  })
+
+  it.each([true, false])('distinguishes an empty PR history from an incomplete search (partial: %s)', async (partial) => {
+    const history = {
+      counts: { open: 0, merged: 0, closed: 0 }, total: partial ? null : 0, counts_partial: partial,
+    }
+    mockFetch([
+      ['/api/health', MOCK_HEALTH_DEFAULT],
+      ['/api/catalog', MOCK_CATALOG],
+      ['/api/me', { authenticated: true, name: 'Demo', github_connected: true, github: { login: 'demo' } }],
+      ['/api/saved', []],
+      ['/api/discover', { items: [], total: 0 }],
+      ['/api/contributions', { connected: true, items: [], ...history }],
+      ['/api/github/overview', { github_connected: true, profile: { login: 'demo' }, prs: [], ...history }],
+    ])
+    render(<App />)
+    expect(await screen.findByText(partial ? /incomplete results/ : /No public PRs found/)).toBeInTheDocument()
+    expect(screen.getByText('Open Pull Requests').parentElement).toHaveTextContent(partial ? '—' : '0')
+    fireEvent.click(screen.getByRole('button', { name: /My Contributions/i }))
+    expect(await screen.findByText(partial ? /incomplete results/ : /No matching public pull requests/)).toBeInTheDocument()
+    expect(Boolean(screen.queryByText('Closed without merge'))).toBe(!partial)
+  })
+
+  it('shows unavailable dashboard counts when the PR search fails', async () => {
+    mockFetch([
+      ['/api/health', MOCK_HEALTH_DEFAULT],
+      ['/api/catalog', MOCK_CATALOG],
+      ['/api/me', { authenticated: true, name: 'Demo', github_connected: true }],
+      ['/api/saved', []],
+      ['/api/discover', { items: [], total: 0 }],
+      ['/api/contributions', { __status: 429, __body: { detail: 'Rate limited' } }],
+    ])
+    render(<App />)
+    expect(await screen.findByText(/Public PR counts are unavailable/)).toBeInTheDocument()
+    expect(screen.getByText('Open Pull Requests').parentElement).toHaveTextContent('—')
+  })
+
   it('performs read-only public PR lookup inside My Contributions cleanly', async () => {
     mockFetch([
       ['/api/health', MOCK_HEALTH_DEFAULT],
@@ -708,8 +779,9 @@ describe('OpenSource Radar V4 Auth & UI', () => {
           mode: 'public_lookup',
           authenticated: false,
           username: 'octocat',
-          counts: { open: 1, merged: 2, closed: 0 },
-          total: 3,
+          counts: { open: 0, merged: 1, closed: 0 },
+          total: null,
+          counts_partial: true,
           items: [
             { repo: 'octocat/Hello-World', number: 42, title: 'Fix typo', url: 'https://github.com/octocat/Hello-World/pull/42', state: 'merged', updated: '2026-12-20T00:00:00Z' },
           ],
@@ -730,6 +802,8 @@ describe('OpenSource Radar V4 Auth & UI', () => {
       expect(screen.getByText('octocat/Hello-World#42')).toBeInTheDocument()
     })
     expect(screen.getByText(/Unauthenticated read-only/i)).toBeInTheDocument()
+    expect(screen.getByText(/Partial counts/)).toBeInTheDocument()
+    expect(screen.queryByText(/of null/)).not.toBeInTheDocument()
   })
 
   it('recovers from lost Radar session on 401 and tab focus without logging out on upstream GitHub 401', async () => {

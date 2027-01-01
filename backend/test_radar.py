@@ -532,6 +532,104 @@ def test_health_exposes_oauth_setup_metadata_without_secrets(monkeypatch):
     assert "GITHUB_CLIENT_SECRET" in data["oauth_required_env"]
 
 
+@pytest.mark.parametrize("total", [57, 100, 157, 1152])
+def test_public_pr_counts_cover_more_than_the_recent_list(monkeypatch, total):
+    # Recent PRs are all open. Merged and closed PRs fall outside both UI lists.
+    states = ["open"] * 33 + ["merged"] * 19 + ["closed"] * (total - 52)
+    session = {"owner": "test", "github": {"login": "demo", "token": "fixture"}}
+    monkeypatch.setattr(main, "_active_session", lambda _: session)
+    searches = []
+
+    async def fake_gh(path, token=None, method="GET", params=None, **kwargs):
+        assert token == "fixture" and method == "GET"
+        if path == "/user":
+            return {"login": "demo"}
+        if path == "/users/demo/repos":
+            return []
+        assert path == "/search/issues"
+        if "is:issue" in params["q"]:
+            return {"items": []}
+        base = "is:pr is:public author:demo"
+        assert params["q"].startswith(base)
+        qualifier = params["q"][len(base):].strip()
+        searches.append(qualifier)
+        if qualifier:
+            state = {"is:open": "open", "is:merged": "merged", "is:closed is:unmerged": "closed"}[qualifier]
+            assert params["per_page"] == 1
+            return {"total_count": states.count(state), "incomplete_results": False}
+        assert params["sort"] == "updated"
+        items = [
+            {
+                "title": f"Change {n}", "number": n, "updated_at": "2026-12-20T00:00:00Z",
+                "html_url": f"https://github.com/demo/project/pull/{n}",
+                "repository_url": "https://api.github.com/repos/demo/project",
+                "state": "open" if state == "open" else "closed",
+                "pull_request": {"merged_at": "2026-12-19T00:00:00Z" if state == "merged" else None},
+            }
+            for n, state in enumerate(states[:params["per_page"]], 1)
+        ]
+        return {"total_count": total, "items": items, "incomplete_results": False}
+
+    monkeypatch.setattr(main, "gh", fake_gh)
+    client = TestClient(app)
+    for endpoint, key, limit in [
+        ("/api/contributions", "items", 30),
+        ("/api/github/overview", "prs", 20),
+        ("/api/contributions/public?username=demo", "items", 30),
+    ]:
+        searches.clear()
+        result = client.get(endpoint).json()
+        assert result["counts"] == {"open": 33, "merged": 19, "closed": total - 52}
+        assert result["total"] == total
+        assert result["counts_partial"] is False
+        assert [p["number"] for p in result[key]] == list(range(1, limit + 1))
+        assert len(searches) == (1 if total <= 100 else 4)
+
+
+@pytest.mark.parametrize("problem", ["limited", "incomplete", "inconsistent", "partial_page", "unauthorized", "stale"])
+def test_pr_search_never_presents_a_partial_breakdown_as_global(monkeypatch, problem):
+    session = {"owner": "test", "github": {"login": "demo", "token": "fixture"}}
+    monkeypatch.setattr(main, "_active_session", lambda _: session)
+
+    async def fake_gh(path, token, params, **kwargs):
+        if params["per_page"] == 1:
+            if problem == "limited":
+                raise HTTPException(429, "Rate limited")
+            if problem == "unauthorized":
+                raise HTTPException(401, "Token revoked")
+            if problem == "stale":
+                # These sum to 152 but contradict the 31 open PRs in the first page.
+                return {"total_count": 30 if "is:open" in params["q"] else 61}
+            return {"total_count": 40, "incomplete_results": problem == "incomplete"}
+        return {
+            "total_count": 152,
+            "incomplete_results": problem == "partial_page",
+            "items": [{
+                "title": "Fix", "number": n, "updated_at": "2026-12-20T00:00:00Z",
+                "html_url": f"https://github.com/demo/project/pull/{n}",
+                "repository_url": "https://api.github.com/repos/demo/project",
+                "state": "open",
+            } for n in range(1, 32)],
+        }
+
+    monkeypatch.setattr(main, "gh", fake_gh)
+    response = TestClient(app).get("/api/contributions")
+    if problem == "unauthorized":
+        assert response.status_code == 401
+        return
+    assert response.status_code == 200
+    result = response.json()
+    assert result["counts_partial"] is True
+    assert result["total"] == (None if problem == "partial_page" else 152)
+    assert result["counts"] == {"open": 30, "merged": 0, "closed": 0}
+    assert len(result["items"]) == 30
+
+
+@pytest.mark.parametrize("total", [None, True, "1", 0])
+def test_invalid_search_totals_cannot_confirm_a_one_item_page(total):
+    assert main._complete_pr_total({"total_count": total, "items": [{}]}) is None
+
+
 def test_public_contributions_lookup_without_impersonation(monkeypatch):
     captured = {}
 
@@ -566,6 +664,7 @@ def test_public_contributions_lookup_without_impersonation(monkeypatch):
     assert data["username"] == "octocat"
     assert "is:pr is:public author:octocat" in captured["params"]["q"]
     assert data["counts"]["merged"] == 1
+    assert data["total"] is None and data["counts_partial"] is True
 
     # Invalid username -> 400
     assert client.get("/api/contributions/public", params={"username": "bad/user"}).status_code == 400

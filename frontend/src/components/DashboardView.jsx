@@ -9,6 +9,18 @@ import {
 } from 'lucide-react'
 import { ELIGIBILITY_META, api, getSimpleEligibilityLabel } from '../api'
 
+function prCountNote(summary) {
+  if (!summary?.counts) return 'Public PR counts are unavailable.'
+  if (summary.counts_partial) {
+    const size = summary.items.length
+    if (!size) return 'Public PR counts are unavailable because GitHub returned incomplete results.'
+    return `Partial counts based on ${size} recent public ${size === 1 ? 'PR' : 'PRs'}.`
+  }
+  if (summary.total === 0) return 'No public PRs found.'
+  if (summary.total === 1) return 'Counts include 1 public PR.'
+  return summary.total != null && `All ${summary.total} public PRs included.`
+}
+
 export default function DashboardView({
   me,
   savedIssues,
@@ -18,7 +30,7 @@ export default function DashboardView({
   onNavigate,
 }) {
   const [recommended, setRecommended] = useState([])
-  const [prCounts, setPrCounts] = useState(null)
+  const [prSummary, setPrSummary] = useState(null)
   const [loading, setLoading] = useState(true)
 
   useEffect(() => {
@@ -27,6 +39,7 @@ export default function DashboardView({
 
     async function loadDashboard() {
       setLoading(true)
+      setPrSummary(null)
       try {
         const [disc, contrib] = await Promise.all([
           api
@@ -41,9 +54,7 @@ export default function DashboardView({
         ])
         if (!active) return
         setRecommended((disc?.items || []).slice(0, 6))
-        if (contrib?.connected) {
-          setPrCounts(contrib.counts || { open: 0, merged: 0, closed: 0 })
-        }
+        if (contrib?.connected) setPrSummary(contrib)
       } finally {
         if (active) setLoading(false)
       }
@@ -53,9 +64,11 @@ export default function DashboardView({
       active = false
       controller.abort()
     }
-  }, [me?.github_connected])
+  }, [me?.github_connected, me?.github?.login])
 
   const readyCount = savedIssues.filter((i) => i.stage === 'ready').length
+  const emptySample = prSummary?.counts_partial && !prSummary.items.length
+  const prCounts = me?.github_connected && !emptySample ? prSummary?.counts : null
 
   return (
     <div className="space-y-6">
@@ -92,16 +105,22 @@ export default function DashboardView({
         <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-slate-900/80">
           <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Open Pull Requests</div>
           <div className="mt-1 text-2xl font-bold text-cyan-700 dark:text-cyan-400">
-            {me?.github_connected ? (prCounts?.open ?? 0) : '—'}
+            {prCounts?.open ?? '—'}
           </div>
         </div>
         <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-slate-900/80">
           <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Merged Pull Requests</div>
           <div className="mt-1 text-2xl font-bold text-purple-700 dark:text-purple-400">
-            {me?.github_connected ? (prCounts?.merged ?? 0) : '—'}
+            {prCounts?.merged ?? '—'}
           </div>
         </div>
       </section>
+
+      {me?.github_connected && !loading && (
+        <p role="status" className="text-xs text-slate-600 dark:text-slate-400">
+          {prCountNote(prSummary)}
+        </p>
+      )}
 
       {!me?.github_connected && (
         <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white px-5 py-4 shadow-sm dark:border-slate-800 dark:bg-slate-900/60">

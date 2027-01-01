@@ -1477,20 +1477,66 @@ def _summarize_pr_items(raw_items):
     return items, counts
 
 
+def _complete_pr_total(result):
+    total = result.get("total_count")
+    if result.get("incomplete_results") or type(total) is not int or total < len(result.get("items", [])):
+        return None
+    return total
+
+
+async def _public_pr_history(login, gh_token, limit, *, client=None):
+    """Keep a recent list separate from the counts across all public PRs."""
+    query = f"is:pr is:public author:{login}"
+
+    async def search(qualifier="", **params):
+        return await gh(
+            "/search/issues", gh_token, client=client, nocache=bool(gh_token),
+            params={"q": query + qualifier, **params},
+        )
+
+    # One request covers most contributors. Only expose the original recent list.
+    page = await search(sort="updated", order="desc", per_page=100)
+    raw = page.get("items", [])
+    total = _complete_pr_total(page)
+    items, page_counts = _summarize_pr_items(raw)
+    items = items[:limit]
+    if total == len(raw):
+        return {"items": items, "counts": page_counts, "total": total, "counts_partial": False}
+
+    def partial():
+        _, recent = _summarize_pr_items(raw[:limit])
+        return {"items": items, "counts": recent, "total": total, "counts_partial": True}
+
+    if total is None:
+        return partial()
+
+    # Avoid walking the search result window. All three counts must agree with
+    # the total and cover every PR on the first page, even past the UI limit.
+    counts = {}
+    for state, qualifier in (("open", "is:open"), ("merged", "is:merged"), ("closed", "is:closed is:unmerged")):
+        try:
+            result = await search(f" {qualifier}", per_page=1)
+        except HTTPException as exc:
+            if exc.status_code != 429:
+                raise
+            return partial()
+        count = _complete_pr_total(result)
+        if count is None or count < page_counts[state]:
+            return partial()
+        counts[state] = count
+    if sum(counts.values()) != total:
+        return partial()
+    return {"items": items, "counts": counts, "total": total, "counts_partial": False}
+
+
 @router.get("/api/contributions")
 async def contributions(r: Request):
     sess = require_session(r)
     gh_info = sess.get("github")
     if not gh_info:
         return {"connected": False, "google_authenticated": bool(sess.get("google_linked")), "items": []}
-    result = await gh(
-        "/search/issues",
-        gh_info["token"],
-        nocache=True,
-        params={"q": f"is:pr is:public author:{gh_info['login']}", "sort": "updated", "per_page": 30},
-    )
-    items, counts = _summarize_pr_items(result.get("items", []))
-    return {"connected": True, "login": gh_info["login"], "counts": counts, "total": len(items), "items": items}
+    history = await _public_pr_history(gh_info["login"], gh_info["token"], 30)
+    return {"connected": True, "login": gh_info["login"], **history}
 
 
 @router.get("/api/github/overview")
@@ -1522,13 +1568,7 @@ async def github_overview(r: Request):
             nocache=True,
             params={"type": "owner", "sort": "updated", "per_page": 12},
         )
-        prs_raw = await gh(
-            "/search/issues",
-            gh_token,
-            client=client,
-            nocache=True,
-            params={"q": f"is:pr is:public author:{verified_login}", "sort": "updated", "per_page": 20},
-        )
+        history = await _public_pr_history(verified_login, gh_token, 20, client=client)
 
         public_repos = [
             {
@@ -1584,7 +1624,6 @@ async def github_overview(r: Request):
             else:
                 raise
 
-    pr_items, pr_counts = _summarize_pr_items(prs_raw.get("items", []))
     return {
         "google_authenticated": True,
         "github_connected": True,
@@ -1599,8 +1638,10 @@ async def github_overview(r: Request):
         },
         "languages": top_langs,
         "repos": public_repos,
-        "prs": pr_items,
-        "counts": pr_counts,
+        "prs": history["items"],
+        "counts": history["counts"],
+        "total": history["total"],
+        "counts_partial": history["counts_partial"],
         "opportunities": opportunities[:8],
         "opportunities_note": opp_note,
     }
@@ -1611,11 +1652,7 @@ async def public_contributions(r: Request, username: str):
     require_session(r)
     clean_user = safe_owner(username.strip())
     try:
-        result = await gh(
-            "/search/issues",
-            token(r),
-            params={"q": f"is:pr is:public author:{clean_user}", "sort": "updated", "order": "desc", "per_page": 30},
-        )
+        history = await _public_pr_history(clean_user, token(r), 30)
     except HTTPException as exc:
         if exc.status_code == 422:
             raise HTTPException(
@@ -1623,7 +1660,6 @@ async def public_contributions(r: Request, username: str):
                 f"GitHub user '@{clean_user}' could not be searched or does not have searchable public PRs.",
             ) from exc
         raise
-    items, counts = _summarize_pr_items(result.get("items", []))
     return {
         "mode": "public_lookup",
         "authenticated": False,
@@ -1632,9 +1668,7 @@ async def public_contributions(r: Request, username: str):
             f"Read-only public GitHub PR search for @{clean_user}. "
             "Does not authenticate or verify account ownership."
         ),
-        "counts": counts,
-        "total": len(items),
-        "items": items,
+        **history,
     }
 
 

@@ -51,9 +51,25 @@ function PrStateBadge({ state }) {
   )
 }
 
-function PrList({ items, counts, onInspect }) {
+function PrList({ items, counts, total, partial, onInspect }) {
+  if (!items.length && partial) {
+    return (
+      <p role="status" className="text-xs text-slate-600 dark:text-slate-400">
+        Public PR counts are unavailable because GitHub returned incomplete results.
+      </p>
+    )
+  }
+
   return (
     <div className="space-y-3">
+      {(total > 0 || partial) && (
+        <p role="status" className="text-xs text-slate-600 dark:text-slate-400">
+          {total === items.length && (total === 1 ? 'Showing 1 public PR. ' : `Showing all ${total} public PRs. `)}
+          {total > items.length && `Showing ${items.length} of ${total} public PRs, most recently updated first. `}
+          {partial && 'Partial counts cover only the PRs shown.'}
+          {!partial && total > items.length && 'Counts include all results.'}
+        </p>
+      )}
       {counts && (
         <div className="grid grid-cols-3 gap-2">
           <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-2.5 dark:border-emerald-500/20 dark:bg-emerald-500/5">
@@ -65,7 +81,7 @@ function PrList({ items, counts, onInspect }) {
             <div className="text-lg font-bold text-purple-700 dark:text-purple-300">{counts.merged}</div>
           </div>
           <div className="rounded-xl border border-slate-200 bg-slate-50 p-2.5 dark:border-slate-800 dark:bg-slate-950">
-            <div className="text-[11px] text-slate-600 dark:text-slate-400">Closed</div>
+            <div className="text-[11px] text-slate-600 dark:text-slate-400">Closed without merge</div>
             <div className="text-lg font-bold text-slate-700 dark:text-slate-300">{counts.closed}</div>
           </div>
         </div>
@@ -458,6 +474,8 @@ export default function ContributionsView({
                       <PrList
                         items={overview.prs || []}
                         counts={overview.counts}
+                        total={overview.total}
+                        partial={overview.counts_partial}
                         onInspect={inspectReviews}
                       />
 
@@ -574,7 +592,13 @@ export default function ContributionsView({
                 <div className="text-[11px] text-slate-500 dark:text-slate-400">
                   Public search for <span className="font-mono font-semibold">@{publicData.username}</span> • Unauthenticated read-only
                 </div>
-                <PrList items={publicData.items} counts={publicData.counts} onInspect={inspectReviews} />
+                <PrList
+                  items={publicData.items}
+                  counts={publicData.counts}
+                  total={publicData.total}
+                  partial={publicData.counts_partial}
+                  onInspect={inspectReviews}
+                />
               </div>
             )}
           </div>
